@@ -906,6 +906,19 @@ impl App {
                     self.detail = true;
                 }
                 q if q.starts_with("q=") => self.query = q[2..].to_string(),
+                // bande-annonce : « secret » choisit l'entrée secrète du jour, chaque « +r » fait un Ctrl+R
+                #[cfg(feature = "capture")]
+                q if q.starts_with("secret") => {
+                    self.refresh();
+                    let secret = |id: &u64| self.store.as_ref().and_then(|st| st.get(*id)).is_some_and(|e| e.secret);
+                    if let Some(i) = self.results.iter().position(secret) {
+                        self.sel = i;
+                        self.scroll_to_sel = true;
+                        for _ in 0..q.matches("+r").count() {
+                            self.run_command("reveler");
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1302,6 +1315,38 @@ mod demo {
             im.save(&p).unwrap();
             p
         };
+        // fausse capture « document » : le texte que l'OCR est censé avoir lu y est vraiment dessiné
+        let diapo = |f: &str, titre: &str, lignes: &[&str]| {
+            use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+            let (w, h) = (960usize, 600usize);
+            let ctx = egui::Context::default();
+            theme::install_fonts_with(&ctx, theme::FontOptions { bold: true, ..Default::default() });
+            let mut rendu = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+            let mut px = vec![[0u8; 4]; w * h];
+            // deux images : les polices installées ne servent qu'à partir de la suivante
+            for _ in 0..2 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))), ..Default::default() };
+            let out = ctx.run_ui(raw, |ui| {
+                let p = ui.ctx().layer_painter(egui::LayerId::background());
+                let encre = egui::Color32::from_rgb(34, 38, 52);
+                p.rect_filled(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32)), 0.0, egui::Color32::from_rgb(246, 244, 238));
+                p.rect_filled(egui::Rect::from_min_size(egui::pos2(70.0, 84.0), egui::vec2(12.0, 76.0)), 4.0, egui::Color32::from_rgb(92, 110, 200));
+                p.text(egui::pos2(106.0, 122.0), egui::Align2::LEFT_CENTER, titre, egui::FontId::proportional(72.0), encre);
+                for (i, l) in lignes.iter().enumerate() {
+                    p.text(egui::pos2(110.0, 250.0 + i as f32 * 92.0), egui::Align2::LEFT_CENTER, l, egui::FontId::proportional(54.0), encre);
+                }
+            });
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            rendu.render(&mut BufferMutRef::new(&mut px, w, h), &prims, &out.textures_delta, out.pixels_per_point);
+            }
+            let im = image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
+                let c = px[y as usize * w + x as usize];
+                image::Rgb([c[2], c[1], c[0]])
+            });
+            let p = dir.join(format!("demo-{f}.png"));
+            im.save(&p).unwrap();
+            p
+        };
         let t0 = now();
         let auj = cartes::debut(chrono::Local::now().date_naive());
         // (minutes avant maintenant, texte, épinglé, secret, image, source)
@@ -1357,8 +1402,8 @@ mod demo {
         ajoute(&mut st, 60, "C:\\Projects\\demo\\Q3 report.docx\nC:\\Projects\\demo\\appendix.pdf", false, false, None, "files.exe");
         ajoute(&mut st, 31, "{\"id\": 42, \"status\": \"ok\", \"retries\": 3}", false, false, None, "editor.exe");
         ajoute(&mut st, 20, "ghp_Example0Fake1Token2ForDemo3Only", false, true, None, "terminal.exe");
-        ajoute(&mut st, 15, "Team meeting Thursday at 2 PM: bring the mockups, the list of choices and the startup measurements.", true, false, None, "chat.exe");
-        ajoute(&mut st, 12, "", false, false, Some((mur("", "a"), "Team meeting agenda: mockups, background choice, startup measurements")), "Capture");
+        ajoute(&mut st, 15, "Lunch with Tom on the 14th, 12:30: bring the blue folder.", true, false, None, "chat.exe");
+        ajoute(&mut st, 12, "", false, false, Some((diapo("a", "Team meeting agenda", &["•  Mockups", "•  Background choice", "•  Startup times"]), "Team meeting agenda\n• Mockups\n• Background choice\n• Startup times")), "Capture");
         ajoute(&mut st, 5, "git push origin theme-colors", false, false, None, "terminal.exe");
         ajoute(&mut st, 2, "https://doc.rust-lang.org/book/ch16-00-concurrency.html", false, false, None, "browser.exe");
         assert!(st.entries.len() > 20);
