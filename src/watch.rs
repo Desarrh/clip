@@ -23,6 +23,8 @@ pub enum Event {
     Capture,
     Quit,
     TogglePause,
+    /// « Mettre à jour » dans le menu de l'icône
+    Update,
     /// raccourci refusé par Windows (déjà pris) : message pour l'utilisateur
     Warn(String),
 }
@@ -54,7 +56,14 @@ const HK_HISTORY: i32 = 1;
 const HK_CAPTURE: i32 = 2;
 const TIMER_CLEAR: usize = 7;
 static CLEAR_SEQ: AtomicIsize = AtomicIsize::new(0);
+/// version à installer (`v0.12.0`), pour l'entrée « Mettre à jour » du menu de l'icône
+static MAJ: Mutex<Option<String>> = Mutex::new(None);
 static HISTORY_ON: AtomicIsize = AtomicIsize::new(0);
+
+/// Dit au menu de l'icône quelle version attend (aucune : `None`).
+pub fn version_maj(v: Option<String>) {
+    *MAJ.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
 
 fn send(e: Event) {
     if let Ok(s) = SINK.lock() {
@@ -160,6 +169,9 @@ fn menu(hwnd: HWND) {
         AppendMenuW(m, MF_STRING, 2, wide(&format!("{}\t{}", tr!("Capture"), socle::i18n::keys(&cap))).as_ptr());
         AppendMenuW(m, MF_STRING, 3, wide(tr!("Mettre en pause / reprendre")).as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+        if let Some(v) = MAJ.lock().ok().and_then(|v| v.clone()) {
+            AppendMenuW(m, MF_STRING, 5, wide(&tr!("Mettre à jour ({v})", v = v)).as_ptr());
+        }
         AppendMenuW(m, MF_STRING, 4, wide(tr!("Quitter Clip")).as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -171,6 +183,7 @@ fn menu(hwnd: HWND) {
             2 => send(Event::Capture),
             3 => send(Event::TogglePause),
             4 => send(Event::Quit),
+            5 => send(Event::Update),
             _ => {}
         }
     }

@@ -19,6 +19,7 @@ mod watch;
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use socle::tr;
 use std::num::NonZeroU32;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -34,7 +35,8 @@ struct Gfx {
     egui: egui_winit::State,
     _context: softbuffer::Context<Rc<Window>>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-    renderer: EguiSoftwareRender,
+    /// partagé avec le socle : il redessine le fond pendant que la fenêtre bouge
+    renderer: Rc<RefCell<EguiSoftwareRender>>,
 }
 
 enum UserEvent {
@@ -43,6 +45,8 @@ enum UserEvent {
     Job(app::Job),
     /// une 2e instance a été lancée : montrer l'historique
     Front,
+    /// Copper demande la fermeture (mise à jour de toutes les applis) : enregistrer et quitter
+    Fermer,
 }
 
 struct Runner {
@@ -63,7 +67,14 @@ struct Runner {
     dragging: bool,
     trace_fait: bool,
     cree_a: Instant,
+    /// nouvelle version essayée : à confirmer après la première image (ou au démarrage caché)
+    essai: bool,
+    /// dernière recherche de mise à jour fenêtre cachée
+    maj_cache: Instant,
 }
+
+/// Fenêtre cachée : écart entre deux visites de la mise à jour.
+const MAJ_CACHE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Millisecondes écoulées depuis la création du processus (mesure du démarrage).
 fn depuis_creation_ms() -> f64 {
@@ -164,11 +175,29 @@ impl Runner {
         {
             let px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut buf[..]);
             let mut target = BufferMutRef::new(px, w.get() as usize, h.get() as usize);
-            gfx.renderer.render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
+            gfx.renderer.borrow_mut().render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
         }
         let _ = buf.present();
+        self.confirmer_essai();
         self.mesures(&gfx_hwnd);
         self.after_frame();
+    }
+
+    /// La nouvelle version tourne : l'essai est réussi (sinon elle serait reprise pour un échec
+    /// au 3e démarrage), et les autres noms de l'exe reprennent son contenu.
+    fn confirmer_essai(&mut self) {
+        if std::mem::take(&mut self.essai) && socle::update::confirm_started() {
+            socle::update::accorder_copies(&["Clip.exe", "Memoire.exe"]);
+        }
+    }
+
+    /// Enregistre et quitte vraiment.
+    fn quitter(&mut self) -> ! {
+        if let Some(a) = self.app.as_mut() {
+            a.fin();
+        }
+        watch::stop();
+        std::process::exit(0);
     }
 
     /// Mesures et capture des tests (variables d'environnement, sans effet sinon) :
@@ -201,9 +230,7 @@ impl Runner {
         let Some(app) = self.app.as_mut() else { return };
         let out = std::mem::take(&mut app.out);
         if out.quit {
-            app.fin();
-            watch::stop();
-            std::process::exit(0);
+            self.quitter();
         }
         if let Some(sz) = out.resize {
             self.place(Some(sz));
@@ -344,7 +371,7 @@ impl ApplicationHandler<UserEvent> for Runner {
         let context = softbuffer::Context::new(window.clone()).expect("softbuffer");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("surface");
         let egui = egui_winit::State::new(self.ctx.clone(), egui::ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), None, Some(8192));
-        let renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+        let renderer = Rc::new(RefCell::new(EguiSoftwareRender::new(ColorFieldOrder::Bgra)));
         // captures de test au cadrage des maquettes (rendues à 1,25) : `MEMOIRE_ZOOM=1.25`
         if let Some(z) = std::env::var("MEMOIRE_ZOOM").ok().filter(|_| test).and_then(|v| v.parse::<f32>().ok()) {
             self.ctx.set_zoom_factor(z);
@@ -357,7 +384,12 @@ impl ApplicationHandler<UserEvent> for Runner {
             });
             let mut a = app::App::new(&self.ctx, s, data_dir(), wake);
             a.hwnd = hwnd;
-            a.donner_fenetre(hwnd);
+            let r = renderer.clone();
+            a.donner_fenetre(hwnd, move |px, w, h| {
+                if let Ok(mut r) = r.try_borrow_mut() {
+                    r.blit_canvas_to_buffer(&mut BufferMutRef::new(bytemuck::cast_slice_mut(px), w, h));
+                }
+            });
             if let Some(msg) = socle::crash::pending_toast(app::nom_reglages(), "Clip") {
                 a.toast(msg, true);
             }
@@ -376,6 +408,8 @@ impl ApplicationHandler<UserEvent> for Runner {
         self.gfx = Some(Gfx { window, egui, _context: context, surface, renderer });
         if test || !self.start_hidden {
             self.show(true);
+        } else {
+            self.confirmer_essai(); // démarrage caché : aucune image ne viendra
         }
     }
 
@@ -420,6 +454,10 @@ impl ApplicationHandler<UserEvent> for Runner {
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
             UserEvent::RepaintAt(t) => {
+                // fenêtre cachée : la réponse d'une recherche de mise à jour arrive ici
+                if !self.visible && !socle::testmode::enabled() && self.app.as_mut().is_some_and(|a| a.maj_tick(&self.ctx)) {
+                    self.quitter();
+                }
                 if t <= Instant::now() {
                     if let Some(g) = &self.gfx {
                         g.window.request_redraw();
@@ -429,6 +467,7 @@ impl ApplicationHandler<UserEvent> for Runner {
                 }
             }
             UserEvent::Front => self.show(true),
+            UserEvent::Fermer => self.quitter(),
             UserEvent::Watch(e) => match e {
                 watch::Event::Copied(c) => {
                     if let Some(a) = self.app.as_mut() {
@@ -457,12 +496,12 @@ impl ApplicationHandler<UserEvent> for Runner {
                     }
                 }
                 watch::Event::Capture => self.start_capture(),
-                watch::Event::Quit => {
-                    if let Some(a) = self.app.as_mut() {
-                        a.fin();
+                watch::Event::Quit => self.quitter(),
+                watch::Event::Update => {
+                    if let Some(a) = self.app.as_ref() {
+                        a.installer_maj();
                     }
-                    watch::stop();
-                    std::process::exit(0);
+                    self.focus(); // l'avancement (ou l'échec) se lit en bas de la fenêtre
                 }
                 watch::Event::TogglePause => {
                     if let Some(a) = self.app.as_mut() {
@@ -497,16 +536,30 @@ impl ApplicationHandler<UserEvent> for Runner {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // fenêtre cachée (l'appli vit dans la zone de notification) : la recherche quotidienne part
+        // quand même, au plus une fois par heure
+        let cache = !self.visible && !socle::testmode::enabled() && self.app.is_some();
+        if cache && self.maj_cache.elapsed() >= MAJ_CACHE {
+            self.maj_cache = Instant::now();
+            if self.app.as_mut().is_some_and(|a| a.maj_tick(&self.ctx)) {
+                self.quitter();
+            }
+        }
+        let t_maj = cache.then(|| self.maj_cache + MAJ_CACHE);
+        let fin = |t: Option<Instant>| match (t, t_maj) {
+            (Some(a), Some(b)) => ControlFlow::WaitUntil(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => ControlFlow::WaitUntil(a),
+            (None, None) => ControlFlow::Wait,
+        };
         match self.next_repaint {
             Some(t) if t <= Instant::now() => {
                 self.next_repaint = None;
                 if let Some(g) = &self.gfx {
                     g.window.request_redraw();
                 }
-                el.set_control_flow(ControlFlow::Wait);
+                el.set_control_flow(fin(None));
             }
-            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
-            None => el.set_control_flow(ControlFlow::Wait),
+            t => el.set_control_flow(fin(t)),
         }
     }
 
@@ -570,11 +623,12 @@ fn window_icon() -> Option<winit::window::Icon> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = socle::update::arguments();
     // ancien nom « Mémoire » : réglages et données déplacés vers « Clip » avant toute lecture
     let cli = args.iter().any(|a| a == "--stats-semaine" || a == "--chercher" || a == "--copier");
     let nom = *app::NOM.get_or_init(|| app::resoudre_nom(cli));
     socle::crash::install(nom, env!("CARGO_PKG_VERSION"));
+    socle::update::rollback_on_panic();
     // avant tout texte affiché, y compris par les commandes sans fenêtre
     let settings: app::Settings = socle::settings::load(app::nom_reglages());
     socle::i18n::init(&[("en", include_str!("../lang/en.txt"))], &settings.langue);
@@ -623,15 +677,20 @@ fn main() {
         let ok = args.get(i + 1).and_then(|v| v.parse::<u64>().ok()).is_some_and(|id| cli_copy(&data_dir(), id));
         std::process::exit(if ok { 0 } else { 2 });
     }
+    if socle::update::startup() == socle::update::Startup::RolledBack {
+        return;
+    }
+    socle::update::cleanup_old();
+    let apres_maj = socle::update::is_after_update();
     let start_hidden = args.iter().any(|a| a == "--demarrage");
     let mut instance = None;
     if socle::testmode::enabled() {
         socle::testmode::low_priority();
     } else {
         match socle::instance::start(nom, &args) {
-            socle::instance::Start::Forwarded => return,
+            socle::instance::Start::Forwarded if !apres_maj => return,
             socle::instance::Start::Primary(i) => instance = Some(i),
-            socle::instance::Start::Alone => {}
+            _ => {}
         }
     }
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("boucle d’événements");
@@ -644,12 +703,19 @@ fn main() {
             }
         });
     }
+    // Copper (« Tout mettre à jour ») : l'historique est enregistré par `fin` avant de quitter
+    if !socle::testmode::enabled() {
+        let p = proxy.clone();
+        socle::copper::ecouter(move || {
+            let _ = p.send_event(UserEvent::Fermer);
+        });
+    }
     let ctx = egui::Context::default();
     let p2 = proxy.clone();
     ctx.set_request_repaint_callback(move |info| {
         let _ = p2.send_event(UserEvent::RepaintAt(Instant::now() + info.delay));
     });
-    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, trace_fait: false, cree_a: Instant::now() };
+    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
     let _ = event_loop.run_app(&mut runner);
 }
 

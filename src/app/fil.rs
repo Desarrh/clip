@@ -259,6 +259,10 @@ impl App {
             self.ouvrir_snip(None);
         }
 
+        // une nouvelle version existe : pastille à gauche des boutons, un clic l'installe
+        let zone = Rect::from_min_max(pos2(sb.left() - 220.0, sb.center().y - 11.0), pos2(sb.left() - 12.0, sb.center().y + 11.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(zone).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| self.maj.pastille(ui, &p));
+
         // recherche (dans tout l'historique)
         let sr = Rect::from_min_size(pos2(lx, s.top() + 88.0), vec2(rx - lx, 48.0));
         let sid = Id::unique("recherche");
@@ -1086,6 +1090,8 @@ impl App {
             });
             ui.add_space(10.0);
             egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
+                self.maj.bloc(ui, &op);
+                ui.add_space(12.0);
                 ui.columns(2, |c| {
                     egui::ScrollArea::vertical().id_salt("reg-g").max_height(haut).min_scrolled_height(haut).show(&mut c[0], |ui| {
                         self.hab.reglages_fond(ui); // thème (sombre, clair, comme Windows) en premier

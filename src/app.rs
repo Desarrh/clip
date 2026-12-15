@@ -50,6 +50,8 @@ pub struct Settings {
     pub langue: String,
     /// fond (uni par défaut), accent, animations
     pub apparence: socle::theme::Apparence,
+    /// mise à jour : vérification automatique, dernière vérification
+    pub maj: socle::ui::maj::Reglages,
 }
 
 impl Default for Settings {
@@ -72,9 +74,13 @@ impl Default for Settings {
             fermer_perte_focus: false,
             langue: String::new(),
             apparence: Default::default(),
+            maj: Default::default(),
         }
     }
 }
+
+/// Mises à jour : les versions publiées sur GitHub.
+pub static UPDATER: socle::update::Updater = socle::update::Updater { repo: "Desarrh/clip", current: env!("CARGO_PKG_VERSION"), asset_suffix: "windows-x64.zip", exe_name: Some("Clip.exe") };
 
 /// Travail de fond terminé (renvoyé par les threads).
 pub enum Job {
@@ -188,6 +194,10 @@ pub struct App {
     qr: Option<snip::PanneauQr>,
     /// vue de l'image en grand : (id de l'entrée, zoom (1 = ajusté à la fenêtre), décalage en pixels)
     vue: (u64, f32, egui::Vec2),
+    /// mise à jour (bloc des réglages, pastille, bandeau, recherche quotidienne)
+    maj: socle::ui::maj::MiseAJour,
+    /// Copper : l'appli ne doit pas être fermée (image de capture non enregistrée)
+    occupe: Option<socle::copper::Occupe>,
     /// fenêtre « Apparence » ouverte
     apparence: bool,
     /// raccourcis globaux suspendus : un raccourci est en cours de saisie dans les réglages
@@ -285,6 +295,8 @@ impl App {
             snip: None,
             qr: None,
             vue: (0, 1.0, egui::Vec2::ZERO),
+            maj: socle::ui::maj::MiseAJour::new(UPDATER.clone(), s.maj.clone()),
+            occupe: None,
             apparence: false,
             suspendu: false,
             scene: false,
@@ -407,8 +419,9 @@ impl App {
 
     /// L'éditeur de capture ou un tableau est ouvert : la fenêtre garde son contenu.
     /// Donne la fenêtre au fond « Windows » (calé sur le bureau).
-    pub fn donner_fenetre(&mut self, hwnd: isize) {
+    pub fn donner_fenetre(&mut self, hwnd: isize, interface: impl FnMut(&mut [u32], usize, usize) + 'static) {
         self.hab.set_fenetre(hwnd);
+        self.hab.suivre(interface);
     }
 
     /// Le fond dépend de la place de la fenêtre : à redessiner quand elle bouge.
@@ -968,6 +981,14 @@ impl App {
                     crate::qr::Trouve { texte: "Table 12 : merci de patienter".into(), genre: crate::qr::Genre::Texte },
                 ]),
                 "apparence" => self.apparence = true,
+                // mise à jour : « maj » (pastille), « maj-apparence » (bloc des réglages), « maj-cours » (bandeau)
+                m if m.starts_with("maj") => {
+                    use socle::update::{Etape, Etat, Release};
+                    let r = Release { version: "0.12.0".into(), tag: "v0.12.0".into(), url: String::new(), page: String::new(), notes: String::new(), sha256: String::new() };
+                    let etat = if m == "maj-cours" { Etat::EnCours { etape: Etape::Telechargement, part: 0.42 } } else { Etat::Repos };
+                    self.maj.montrer(Some(r), etat, m == "maj-apparence");
+                    self.apparence = m == "maj-apparence";
+                }
                 "palette" => self.palette.open_with("pin"),
                 "jour-1" => {
                     self.refresh();
@@ -1004,6 +1025,13 @@ impl App {
         if let Some(e) = self.saver.take_error() {
             self.toast(e, true);
         }
+        if self.maj_tick(ctx) {
+            self.out.quit = true;
+        }
+        // Copper ne ferme pas l'appli pendant qu'une capture est en cours de retouche
+        if self.editor.is_some() != self.occupe.is_some() {
+            self.occupe = self.editor.is_some().then(socle::copper::Occupe::nouveau);
+        }
         if self.editor.is_some() {
             self.draw_editor(ui);
         } else if self.planche.is_some() {
@@ -1014,6 +1042,33 @@ impl App {
             self.draw_history(ui);
         }
         self.draw_qr(ctx);
+        self.maj_bandeau(ctx);
+    }
+
+    /// Début d'image de la mise à jour : recherche quotidienne, réponse, réglages. Vrai quand la
+    /// nouvelle version tourne déjà : enregistrer et quitter. Aussi appelée fenêtre cachée.
+    pub fn maj_tick(&mut self, ctx: &egui::Context) -> bool {
+        if self.maj.debut(ctx) {
+            self.s.maj = self.maj.reglages.clone();
+            let _ = self.saver.flush(nom_reglages(), &self.s);
+        }
+        crate::watch::version_maj(self.maj.disponible().map(|r| r.tag.clone()));
+        self.maj.terminee()
+    }
+
+    /// Entrée « Mettre à jour » du menu de la zone de notification.
+    pub fn installer_maj(&self) {
+        self.maj.installer(&self.ctx);
+    }
+
+    /// Avancement ou échec d'une mise à jour, en bas de la fenêtre, dans toutes les vues.
+    fn maj_bandeau(&mut self, ctx: &egui::Context) {
+        let r = ctx.content_rect();
+        let p = self.opaque;
+        egui::Area::new(egui::Id::unique("maj-bandeau")).order(egui::Order::Foreground).anchor(egui::Align2::LEFT_BOTTOM, vec2(12.0, -12.0)).show(ctx, |ui| {
+            ui.set_width((r.width() - 24.0).max(100.0));
+            self.maj.bandeau(ui, &p);
+        });
     }
 
     fn draw_editor(&mut self, root: &mut egui::Ui) {
@@ -1094,7 +1149,8 @@ impl App {
         }
         if changed {
             let img = annotate::render(&ed.base, ed.w, ed.h, &ed.marks);
-            ed.tex.set(egui::ColorImage::from_rgba_unmultiplied([ed.w as usize, ed.h as usize], &img), egui::TextureOptions::LINEAR);
+            // une texture neuve : modifier l'ancienne sur place laisserait le rendu à l'image d'avant
+            ed.tex = ctx.load_texture("capture", egui::ColorImage::from_rgba_unmultiplied([ed.w as usize, ed.h as usize], &img), egui::TextureOptions::LINEAR);
         }
         if qr {
             if let Some(ed) = self.editor.as_ref() {
@@ -1300,6 +1356,27 @@ mod tests_v2 {
         assert_eq!(a.sel, 2);
         images(&ctx, &mut a, vec![touche(egui::Key::Escape)]);
         assert!(!a.detail);
+    }
+
+    /// L'aperçu de la capture suit les retouches : chaque changement donne une texture neuve.
+    #[test]
+    fn texture_de_l_editeur_neuve() {
+        let (ctx, mut a) = app("texture-editeur");
+        a.on_job(Job::Shot(Some(Shot { rgba: vec![200; 40 * 40 * 4], w: 40, h: 40 })));
+        images(&ctx, &mut a, vec![]);
+        let ed = a.editor.as_mut().unwrap();
+        ed.marks.push(Mark { tool: Tool::Rect, a: (2.0, 2.0), b: (20.0, 20.0) });
+        let avant = ed.tex.id();
+        let ctrl_z = egui::Event::Key { key: egui::Key::Z, physical_key: Some(egui::Key::Z), pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        images(&ctx, &mut a, vec![ctrl_z]);
+        let ed = a.editor.as_ref().unwrap();
+        assert!(ed.marks.is_empty());
+        assert_ne!(ed.tex.id(), avant, "l'aperçu garde l'ancienne texture");
+        // occupé tant que la capture n'est pas enregistrée (Copper ne ferme pas l'appli)
+        assert!(a.occupe.is_some());
+        a.editor = None;
+        images(&ctx, &mut a, vec![]);
+        assert!(a.occupe.is_none());
     }
 
     /// Image en grand : ajustée au départ, la molette zoome vers le pointeur, le double-clic revient.

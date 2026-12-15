@@ -290,3 +290,4 @@ Ouvrir = Open
 {a} : le texte copié en ce moment · {b} ou {c} : demandé au collage = {a}: the text on the clipboard right now · {b} or {c}: asked when pasting
 Une variable inconnue reste telle quelle · {a} et {b} donnent une accolade · double-clic dans la liste : copier = An unknown variable stays as is · {a} and {b} give a brace · double-click in the list: copy
 Aucun résultat. = No results.
+Mettre à jour ({v}) = Update ({v})
