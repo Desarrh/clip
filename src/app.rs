@@ -406,6 +406,16 @@ impl App {
     }
 
     /// L'éditeur de capture ou un tableau est ouvert : la fenêtre garde son contenu.
+    /// Donne la fenêtre au fond « Windows » (calé sur le bureau).
+    pub fn donner_fenetre(&mut self, hwnd: isize) {
+        self.hab.set_fenetre(hwnd);
+    }
+
+    /// Le fond dépend de la place de la fenêtre : à redessiner quand elle bouge.
+    pub fn suit_le_bureau(&self) -> bool {
+        self.hab.suit_le_bureau()
+    }
+
     pub fn editing(&self) -> bool {
         self.editor.is_some() || self.planche.is_some() || self.snip.is_some()
     }
@@ -1386,7 +1396,7 @@ mod tests_v2 {
         for _ in 0..3 {
             images(&ctx, &mut a, vec![]);
         }
-        assert!(a.en_snippets());
+        assert!(a.snip.is_some());
         a.snip_flush();
         assert_eq!(crate::snippets::charger(&a.dir).unwrap().len(), 1);
         a.fermer_snip();

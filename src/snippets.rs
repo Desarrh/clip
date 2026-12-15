@@ -196,7 +196,7 @@ fn noms(format: &str, d: NaiveDateTime) -> String {
     let (js, ms) = if fr { (&JOURS_FR, &MOIS_FR) } else { (&JOURS_EN, &MOIS_EN) };
     let j = js[d.weekday().num_days_from_monday() as usize];
     let m = ms[d.month0() as usize];
-    let court = |s: &str| s.chars().take(if fr { 3 } else { 3 }).collect::<String>();
+    let court = |s: &str| s.chars().take(3).collect::<String>();
     format.replace("%A", j).replace("%a", &court(j)).replace("%B", m).replace("%b", &court(m))
 }
 

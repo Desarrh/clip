@@ -357,6 +357,7 @@ impl ApplicationHandler<UserEvent> for Runner {
             });
             let mut a = app::App::new(&self.ctx, s, data_dir(), wake);
             a.hwnd = hwnd;
+            a.donner_fenetre(hwnd);
             if let Some(msg) = socle::crash::pending_toast(app::nom_reglages(), "Clip") {
                 a.toast(msg, true);
             }
@@ -389,6 +390,12 @@ impl ApplicationHandler<UserEvent> for Runner {
                 self.hide();
             }
             // l'historique reste ouvert quand on clique ailleurs, sauf option « fermer en perdant le focus » (comme Win+V)
+            // le fond « Windows » est calé sur le bureau : il se redessine quand la fenêtre bouge
+            WindowEvent::Moved(_) => {
+                if self.visible && self.app.as_ref().is_some_and(|a| a.suit_le_bureau()) {
+                    gfx.window.request_redraw();
+                }
+            }
             WindowEvent::Focused(f) => {
                 self.focused = f;
                 if !f {

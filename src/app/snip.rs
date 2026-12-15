@@ -53,10 +53,6 @@ impl Snip {
 }
 
 impl App {
-    pub fn en_snippets(&self) -> bool {
-        self.snip.is_some()
-    }
-
     /// Ouvre la liste (lue à ce moment seulement) ; `nouveau` : texte d'un nouveau snippet à créer.
     pub(super) fn ouvrir_snip(&mut self, nouveau: Option<String>) {
         if self.snip.is_none() {
@@ -152,7 +148,7 @@ impl App {
         if q.is_empty() {
             visibles.sort_by_key(|(_, id)| sn.liste.iter().find(|s| s.id == *id).map(|s| s.nom.to_lowercase()).unwrap_or_default());
         } else {
-            visibles.sort_by(|a, b| b.0.cmp(&a.0));
+            visibles.sort_by_key(|v| std::cmp::Reverse(v.0));
         }
         let ids: Vec<u64> = visibles.into_iter().map(|v| v.1).collect();
         if sn.sel.is_none_or(|s| !sn.liste.iter().any(|x| x.id == s)) {
@@ -315,13 +311,11 @@ impl App {
             sn.focus_nom = true;
             sn.sale = Some(Instant::now());
         }
-        if importer {
-            if let Ok(b) = std::fs::read(snippets::reglages_lanceur()) {
-                let n = snippets::importer_lanceur(&mut sn.liste, &b);
-                sn.a_importer = 0;
-                sn.sale = Some(Instant::now());
-                self.toast(tr!("{n} snippet importé|{n} snippets importés", n = n), false);
-            }
+        if let (true, Ok(b)) = (importer, std::fs::read(snippets::reglages_lanceur())) {
+            let n = snippets::importer_lanceur(&mut sn.liste, &b);
+            sn.a_importer = 0;
+            sn.sale = Some(Instant::now());
+            self.toast(tr!("{n} snippet importé|{n} snippets importés", n = n), false);
         }
         if let Some(id) = supprimer {
             sn.liste.retain(|s| s.id != id);

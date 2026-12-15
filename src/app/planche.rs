@@ -23,13 +23,13 @@ pub(super) enum Outil {
     Texte,
 }
 
-enum Op {
+pub(super) enum Op {
     Ajout(usize, Item),
     Retrait(usize, Item),
     Modif(Item, Item),
 }
 
-enum Geste {
+pub(super) enum Geste {
     Deplace { id: u64, avant: Item, depart: Pos2 },
     Redim { id: u64, avant: Item, depart: Pos2 },
     Vue,
@@ -37,7 +37,7 @@ enum Geste {
     Gomme(Vec<Op>),
 }
 
-struct Edition {
+pub(super) struct Edition {
     /// élément édité (déjà posé) ou nouveau
     id: u64,
     nouveau: bool,
@@ -369,10 +369,6 @@ fn glyphe(ui: &Ui, c: Pos2, g: &str, col: Color32) {
 }
 
 impl App {
-    pub fn en_planche(&self) -> bool {
-        self.planche.is_some()
-    }
-
     /// Ouvre le tableau le plus récent (en crée un au premier usage) : c'est ici seulement que les fichiers sont lus.
     pub(super) fn ouvrir_planche(&mut self) {
         if self.planche.is_some() {
@@ -404,14 +400,14 @@ impl App {
         let bleu = [37, 99, 235, 255];
         let vert = [22, 163, 74, 255];
         let ondes: Vec<Pos2> = (0..120).map(|i| pos2(60.0 + i as f32 * 3.0, 330.0 + (i as f32 * 0.25).sin() * 26.0)).collect();
-        let cercle: Vec<Pos2> = (0..=60).map(|i| pos2(560.0 + (i as f32 / 60.0 * 6.283).cos() * 70.0, 120.0 + (i as f32 / 60.0 * 6.283).sin() * 48.0)).collect();
+        let cercle: Vec<Pos2> = (0..=60).map(|i| pos2(560.0 + (i as f32 / 60.0 * std::f32::consts::TAU).cos() * 70.0, 120.0 + (i as f32 / 60.0 * std::f32::consts::TAU).sin() * 48.0)).collect();
         let fleche = [pos2(520.0, 260.0), pos2(600.0, 190.0), pos2(580.0, 200.0), pos2(600.0, 190.0), pos2(596.0, 214.0)];
         for (pts, c, w) in [(ondes, bleu, 5.0), (cercle, rouge, 4.0), (fleche.to_vec(), vert, 5.0)] {
             if let Some(it) = pl.t.trait_de(&pts, c, w) {
                 pl.t.items.push(it);
             }
         }
-        for (x, y, texte, c, taille) in [(60.0, 40.0, "Launch plan", [31, 29, 26, 255], 34.0), (60.0, 100.0, "1. Pick the theme\n2. Check the colors\n3. Ship on Friday", [37, 99, 235, 255], 20.0), (640.0, 110.0, "Remember this!", [229, 59, 59, 255], 22.0)] {
+        for (x, y, texte, c, taille) in [(60.0, 40.0, "Launch plan", if self.opaque.dark { [245, 245, 245, 255] } else { [31, 29, 26, 255] }, 34.0), (60.0, 100.0, "1. Pick the theme\n2. Check the colors\n3. Ship on Friday", [37, 99, 235, 255], 20.0), (640.0, 110.0, "Remember this!", [229, 59, 59, 255], 22.0)] {
             let g = self.ctx.layer_painter(egui::LayerId::background()).layout(texte.replace("\\n", "\n"), egui::FontId::proportional(taille), Color32::BLACK, 1.0e6);
             let id = pl.t.id_suivant();
             pl.t.items.push(Item { id, x, y, w: g.size().x.ceil(), h: g.size().y.ceil(), c: Contenu::Texte { texte: texte.replace("\\n", "\n"), taille, couleur: c } });
@@ -731,7 +727,17 @@ impl App {
                 }
                 cx += 28.0;
             }
-            cx += 16.0;
+            // autre couleur : sélecteur du socle, avec pipette
+            let mut rvb = ((pl.couleur[0] as u32) << 16) | ((pl.couleur[1] as u32) << 8) | pl.couleur[2] as u32;
+            let rsel = Rect::from_min_size(pos2(cx + 2.0, cy2 - 12.0), vec2(84.0, 24.0));
+            let change = ui.scope_builder(egui::UiBuilder::new().max_rect(rsel).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| socle::theme::selecteur::couleur(ui, &p, Id::unique("planche-selecteur"), &mut rvb)).inner;
+            if change {
+                pl.couleur = [(rvb >> 16) as u8, (rvb >> 8) as u8, rvb as u8, 255];
+                if let Some(ed) = pl.edition.as_mut() {
+                    ed.couleur = pl.couleur;
+                }
+            }
+            cx += 100.0;
             let rs = Rect::from_min_size(pos2(cx, cy2 - 12.0), vec2(150.0, 24.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rs), |ui| {
                 ui.spacing_mut().slider_width = 130.0;
@@ -940,7 +946,7 @@ impl App {
             if pl.t.items.is_empty() && pl.en_cours.is_empty() && pl.edition.is_none() {
                 texte(ui, canvas.center(), Align2::CENTER_CENTER, tr!("Collez avec Ctrl+V, dessinez, ou ajoutez un élément de l'historique"), f(15.0), p.muted);
             }
-            if pl.en_cours.len() >= 1 {
+            if !pl.en_cours.is_empty() {
                 let col = Color32::from_rgba_unmultiplied(pl.couleur[0], pl.couleur[1], pl.couleur[2], pl.couleur[3]);
                 let ep = (pl.taille * z).max(1.0);
                 let pts: Vec<Pos2> = pl.en_cours.iter().map(|q| pl.cam.ecran(*q)).collect();
