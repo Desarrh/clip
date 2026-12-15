@@ -329,7 +329,7 @@ fn travail(mag: Magasin, dir: std::path::PathBuf, wake: Wake, rx: std::sync::mps
     }
 }
 
-fn rond(ui: &Ui, c: Pos2, id: &str, actif: bool, aide: &str, p: &Palette) -> egui::Response {
+pub(super) fn rond(ui: &Ui, c: Pos2, id: &str, actif: bool, aide: &str, p: &Palette) -> egui::Response {
     let r = Rect::from_center_size(c, vec2(38.0, 38.0));
     let resp = ui.interact(r, Id::unique(("planche-bouton", id)), Sense::click()).on_hover_text(aide);
     let voile = if p.dark { Color32::WHITE.gamma_multiply(0.08) } else { Color32::BLACK.gamma_multiply(0.06) };

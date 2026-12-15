@@ -20,6 +20,8 @@ A long-memory clipboard and screenshot tool for Windows, written in Rust. It is 
 - **Alt+V** opens the history (fallback: Ctrl+Shift+V). Win+V and Print Screen are left to Windows.
 - **Today at a glance**: the history opens on today's items, shown as cards by type (link, command, image with its recognized text, hidden secret, JSON, file, text). ← → or the recent-day row go back in time; search covers the whole history and groups results by day. One click on the **eye** of a card (or **Space**) opens it large: the full text, selectable and scrollable, or the image fitted to the window (mouse wheel to zoom, drag to move, double-click to fit again), with Copy, Copy as…, Annotate, Pin. ← → switch to the previous / next item, **Esc** closes.
 - **Whiteboards** (Ctrl+B, or the grid button in the header): a plain surface where you paste with **Ctrl+V** (text or images, at the pointer) and drop items from your history, then move, resize and delete them. Pen with color and size, eraser, text, undo / redo, zoom (mouse wheel) and pan (middle button, or Space + drag). Several named boards, saved automatically and encrypted like the history. Boards are never purged with the history, and an item on a board survives its deletion from the history. Save the board as a PNG or copy it as an image. Nothing is loaded until you open a board.
+- **Snippets** (Ctrl+J, or the star in the header): named texts you copy like a history item (search, double-click), created from scratch or from any text in the history. Variables: `{date}`, `{heure}`, `{demain}`, `{hier}` with an offset and a format (`{date+7j:%d/%m/%Y}`), `{presse-papiers}` (the text on the clipboard) and `{champ:Name}` (asked when you paste). An unknown variable is left as is and flagged in the editor. Stored encrypted like the history and never purged with it; you can import the snippets of Launcher (nothing is removed there).
+- **QR codes**: read the QR codes of an image in the history or of a capture (eye icon, Read QR code), locally and off the interface thread. The content is shown in clear with the full address of a link; Copy, and Open for http/https links only (never opened automatically). Wi-Fi and otpauth codes contain a secret and are hidden until you reveal them.
 - **Appearance**: plain beige background by default; dark, light or same as Windows (followed live); an optional background image (Windows wallpaper, Spotlight, your own image or folder) from the Appearance panel or Ctrl+K.
 
 ## Language
@@ -28,7 +30,7 @@ The interface is available in **English** and **French**. It follows your Window
 
 ## Command line
 
-`Clip.exe --chercher <query> --json [--max 20]` searches the history without opening a window (secrets are never listed), and `Clip.exe --copier <id>` puts a result back on the clipboard.
+`Clip.exe --chercher <query> --json [--max 20]` searches the history without opening a window (secrets are never listed), and `Clip.exe --copier <id>` puts a result back on the clipboard. `Clip.exe --snippets --json` lists snippet names (never their text) and `Clip.exe --snippet <name> [--champ Field=value]…` copies the filled-in text.
 
 `Clip.exe --stats-semaine --json [--semaine YYYY-MM-DD]` prints weekly counts (no content), for example `{"v":1,"debut":"2026-11-23","copies":12,"captures":3,"par_jour":[…]}`.
 

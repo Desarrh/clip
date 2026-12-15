@@ -246,3 +246,47 @@ Enregistré : {p} = Saved to {p}
 Tableau non enregistré : {e} = Couldn't save the board: {e}
 tableau illisible : {e} = couldn't read the board: {e}
 tableau introuvable = board not found
+
+# --- Snippets ---
+Snippets = Snippets
+Snippets (Ctrl+J) = Snippets (Ctrl+J)
+Enregistrer comme snippet = Save as snippet
+Nouveau = New
+snippet = snippet
+Chercher un snippet = Search snippets
+Importer ceux du Lanceur ({n}) = Import the ones from Launcher ({n})
+Copie ses snippets ici, sans rien supprimer chez lui = Copies its snippets here and removes nothing from Launcher
+{n} snippet importé|{n} snippets importés = {n} snippet imported|{n} snippets imported
+Aucun snippet : créez-en un, ou enregistrez un texte de l'historique. = No snippets yet: create one, or save a text from your history.
+Choisissez un snippet, ou créez-en un = Pick a snippet, or create one
+NOM (utilisé par ;nom dans le Lanceur) = NAME (used as ;name in Launcher)
+TEXTE = TEXT
+APERÇU = PREVIEW
+Ce nom est déjà pris : le premier sera utilisé. = This name is already taken: the first one will be used.
+Un snippet a besoin d'un nom. = A snippet needs a name.
+Variable inconnue, laissée telle quelle : {v} = Unknown variable, left as is: {v}
+Champs demandés au collage : {c} = Fields asked when pasting: {c}
+⟨presse-papiers⟩ = ⟨clipboard⟩
+Supprimer = Delete
+Confirmer : supprimer = Click again to delete
+Remplir les champs = Fill in the fields
+Variables : {date}, {heure}, {demain}, {hier}, avec décalage et format : {date+7j:%d/%m/%Y} = Variables: {date}, {heure}, {demain}, {hier}, with offset and format: {date+7j:%d/%m/%Y}
+snippets illisibles : {e} = couldn't read the snippets: {e}
+
+# --- QR codes ---
+Lire le QR code = Read QR code
+Lire le QR code de l'image = Read the QR code in the image
+Lecture du QR code… = Reading the QR code…
+Aucun QR code trouvé dans cette image = No QR code found in this image
+{n} QR code lu|{n} QR codes lus = {n} QR code read|{n} QR codes read
+LIEN = LINK
+RÉSEAU WI-FI = WI-FI NETWORK
+CODE D'AUTHENTIFICATION = AUTHENTICATION CODE
+Réseau : {n} = Network: {n}
+Contient un secret (mot de passe ou clé) : masqué. = Contains a secret (password or key): hidden.
+Site : {d} = Site: {d}
+Attention : adresse en caractères internationaux, vérifiez-la bien. = Careful: the address uses international characters, so check it closely.
+Ouvrir = Open
+{a} : le texte copié en ce moment · {b} ou {c} : demandé au collage = {a}: the text on the clipboard right now · {b} or {c}: asked when pasting
+Une variable inconnue reste telle quelle · {a} et {b} donnent une accolade · double-clic dans la liste : copier = An unknown variable stays as is · {a} and {b} give a brace · double-click in the list: copy
+Aucun résultat. = No results.

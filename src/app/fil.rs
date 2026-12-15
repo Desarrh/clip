@@ -251,6 +251,13 @@ impl App {
         if rt.clicked() {
             self.ouvrir_planche();
         }
+        let sb = Rect::from_center_size(pos2(tb.center().x - 46.0, tb.center().y), vec2(38.0, 38.0));
+        let rs = ui.interact(sb, Id::unique("snippets"), Sense::click()).on_hover_text(tr!("Snippets (Ctrl+J)"));
+        anim::fond(ui, sb, &rs, false, p.hover_bg, p.sel_bg, cr(19.0));
+        icone(ui, sb.center(), 18.0, Icon::Star, if rs.hovered() { p.accent } else { p.muted });
+        if rs.clicked() {
+            self.ouvrir_snip(None);
+        }
 
         // recherche (dans tout l'historique)
         let sr = Rect::from_min_size(pos2(lx, s.top() + 88.0), vec2(rx - lx, 48.0));
@@ -825,6 +832,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
             self.ouvrir_planche();
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) {
+            self.ouvrir_snip(None);
+        }
     }
 
     /// Aperçu en grand de l'entrée choisie : texte complet, ou image + texte reconnu, et actions.
@@ -938,6 +948,12 @@ impl App {
             }
             if e.kind == Kind::Image && bouton(ui, &p, Icon::Edit, tr!("Annoter"), false, false).clicked() {
                 cmd = Some("annoter");
+            }
+            if e.kind == Kind::Image && bouton(ui, &p, Icon::Search, tr!("Lire le QR code"), false, false).clicked() {
+                cmd = Some("qr");
+            }
+            if e.kind == Kind::Text && !e.secret && bouton(ui, &p, Icon::Star, tr!("Enregistrer comme snippet"), false, false).clicked() {
+                cmd = Some("snippet_depuis");
             }
             if bouton(ui, &p, Icon::Pin, if e.pinned { tr!("Désépingler") } else { tr!("Épingler") }, false, e.pinned).clicked() {
                 cmd = Some("epingler");

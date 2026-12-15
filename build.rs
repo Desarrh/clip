@@ -6,7 +6,7 @@ fn main() {
         res.set_icon("assets/icon.ico")
             .set("FileDescription", "Clip")
             // commandes sans fenêtre comprises par cet exe (lu par Bilan avant d'appeler --stats-semaine)
-            .set("MemoireCli", "stats-semaine chercher copier")
+            .set("MemoireCli", "stats-semaine chercher copier snippets snippet snippets-importer")
             .set("ProductName", "Clip")
             .set("InternalName", "clip")
             .set("OriginalFilename", "Clip.exe")

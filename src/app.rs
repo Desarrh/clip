@@ -3,6 +3,7 @@
 
 mod fil;
 mod planche;
+mod snip;
 
 use crate::annotate::{self, Mark, Tool};
 use crate::capture::Shot;
@@ -87,6 +88,8 @@ pub enum Job {
     TabImage(u64, u64, Vec<u8>, u32, u32),
     /// export d'un tableau : (pixels, copier ?, nom du tableau)
     TabExport(Option<(Vec<u8>, u32, u32)>, bool, String),
+    /// QR codes lus dans une image
+    Qr(Vec<crate::qr::Trouve>),
 }
 
 pub type Wake = Arc<dyn Fn(Job) + Send + Sync>;
@@ -179,6 +182,10 @@ pub struct App {
     detail: bool,
     /// tableau blanc ouvert (rien n'est chargé tant qu'on ne l'ouvre pas)
     planche: Option<Box<planche::Planche>>,
+    /// liste des snippets ouverte (lue à l'ouverture seulement)
+    snip: Option<Box<snip::Snip>>,
+    /// QR codes lus, montrés dans une fenêtre
+    qr: Option<snip::PanneauQr>,
     /// vue de l'image en grand : (id de l'entrée, zoom (1 = ajusté à la fenêtre), décalage en pixels)
     vue: (u64, f32, egui::Vec2),
     /// fenêtre « Apparence » ouverte
@@ -275,6 +282,8 @@ impl App {
             comptes: [0; 6],
             detail: false,
             planche: None,
+            snip: None,
+            qr: None,
             vue: (0, 1.0, egui::Vec2::ZERO),
             apparence: false,
             suspendu: false,
@@ -334,6 +343,7 @@ impl App {
     pub fn save_settings(&mut self) {
         let _ = self.saver.flush(nom_reglages(), &self.s);
         self.planche_flush();
+        self.snip_flush();
     }
 
     /// La fenêtre vient d'être (ré)affichée pour l'historique.
@@ -397,7 +407,7 @@ impl App {
 
     /// L'éditeur de capture ou un tableau est ouvert : la fenêtre garde son contenu.
     pub fn editing(&self) -> bool {
-        self.editor.is_some() || self.planche.is_some()
+        self.editor.is_some() || self.planche.is_some() || self.snip.is_some()
     }
 
     /// L'éditeur de capture seul (une nouvelle capture reste possible depuis un tableau).
@@ -490,6 +500,7 @@ impl App {
             Job::Shot(None) => {}
             Job::Info(m, err) => self.toast(m, err),
             Job::TabImage(b, i, px, w, h) => self.planche_image(b, i, px, w, h),
+            Job::Qr(t) => self.qr_trouves(t),
             Job::TabExport(r, copier, nom) => self.planche_export(r, copier, nom),
         }
     }
@@ -763,6 +774,9 @@ impl App {
             Command::new("reveler", tr!("Révéler le secret")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.secret)),
             Command::new("ocr", tr!("Copier le texte de l'image")).group(tr!("Entrée")).keys("Ctrl+Maj+C").icon(Icon::TextFile).enabled(e.is_some_and(|e| e.kind == Kind::Image && !e.text.trim().is_empty())),
             Command::new("explorer", tr!("Afficher dans l'explorateur")).group(tr!("Entrée")).keys("Ctrl+E").icon(Icon::Folder).enabled(e.is_some_and(|e| Self::file_of(e).is_some())),
+            Command::new("snippets", tr!("Snippets")).group("Clip").keys("Ctrl+J").icon(Icon::Star),
+            Command::new("snippet_depuis", tr!("Enregistrer comme snippet")).group(tr!("Entrée")).icon(Icon::Star).enabled(e.is_some_and(|e| e.kind == Kind::Text && !e.secret)),
+            Command::new("qr", tr!("Lire le QR code de l'image")).group(tr!("Entrée")).icon(Icon::Search).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
             Command::new("tableaux", tr!("Tableaux blancs")).group("Clip").keys("Ctrl+B").icon(Icon::Grid),
             Command::new("agrandir", tr!("Ouvrir l'entrée en grand")).group(tr!("Entrée")).keys(tr!("Espace")).icon(Icon::Eye).enabled(e.is_some()),
             Command::new("annoter", tr!("Annoter l'image")).group(tr!("Entrée")).icon(Icon::Edit).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
@@ -802,6 +816,18 @@ impl App {
         match id {
             "agrandir" => self.detail = sel.is_some() && !self.detail,
             "tableaux" => self.ouvrir_planche(),
+            "snippets" => self.ouvrir_snip(None),
+            "snippet_depuis" => {
+                if let Some(t) = self.selected().filter(|e| e.kind == Kind::Text && !e.secret).map(|e| e.text.clone()) {
+                    self.detail = false;
+                    self.ouvrir_snip(Some(t));
+                }
+            }
+            "qr" => {
+                if let Some(id) = self.selected().filter(|e| e.kind == Kind::Image).map(|e| e.id) {
+                    self.lire_qr_entree(id);
+                }
+            }
             "annoter" => {
                 if let Some(i) = sel {
                     self.annoter(i)
@@ -918,6 +944,19 @@ impl App {
             match std::env::var("MEMOIRE_SCENE").unwrap_or_default().as_str() {
                 "detail" => self.detail = true,
                 "tableau" => self.scene_tableau(),
+                "snippets" => {
+                    for t in ["Hello {champ:Name=friend},\nsee you on {date+7j:%A %d %B} at {heure}.\nBest regards", "{date:%d/%m/%Y}", "Meeting notes {demain}\n- {presse-papiers}\n- {curseur}"] {
+                        self.ouvrir_snip(Some(t.replace("\\n", "\n")));
+                    }
+                    if let Some(sn) = self.snip.as_mut() {
+                        sn.sel = sn.liste_premier();
+                    }
+                }
+                "qr" => self.qr_trouves(vec![
+                    crate::qr::Trouve { texte: "https://exemple.fr/promo?code=ABC123".into(), genre: crate::qr::Genre::Lien },
+                    crate::qr::Trouve { texte: "WIFI:T:WPA;S:Maison;P:secret123;;".into(), genre: crate::qr::Genre::Wifi },
+                    crate::qr::Trouve { texte: "Table 12 : merci de patienter".into(), genre: crate::qr::Genre::Texte },
+                ]),
                 "apparence" => self.apparence = true,
                 "palette" => self.palette.open_with("pin"),
                 "jour-1" => {
@@ -959,9 +998,12 @@ impl App {
             self.draw_editor(ui);
         } else if self.planche.is_some() {
             self.draw_planche(ui);
+        } else if self.snip.is_some() {
+            self.draw_snip(ui);
         } else {
             self.draw_history(ui);
         }
+        self.draw_qr(ctx);
     }
 
     fn draw_editor(&mut self, root: &mut egui::Ui) {
@@ -984,6 +1026,7 @@ impl App {
             }
         });
         let mut changed = false;
+        let mut qr = false;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg).inner_margin(8)).show(root, |ui| {
             ui.horizontal(|ui| {
                 for (t, ic, tip) in [(Tool::Arrow, Icon::ArrowRight, tr!("Flèche (A)")), (Tool::Rect, Icon::Crop, tr!("Cadre (R)")), (Tool::Blur, Icon::Filter, tr!("Flou (B)"))] {
@@ -994,6 +1037,7 @@ impl App {
                 }
                 ui.add_space(8.0);
                 undo |= icons::button(ui, Icon::Undo, 32.0, Look::tool(&pal), tr!("Annuler (Ctrl+Z)")).clicked();
+                qr |= icons::button(ui, Icon::Search, 32.0, Look::tool(&pal), tr!("Lire le QR code")).clicked();
                 ui.add_space(8.0);
                 copy |= icons::button(ui, Icon::Copy, 32.0, Look::tool(&pal), tr!("Copier (Entrée)")).clicked();
                 save |= icons::button(ui, Icon::Save, 32.0, Look::tool(&pal), tr!("Enregistrer en PNG et copier (Ctrl+S)")).clicked();
@@ -1041,6 +1085,12 @@ impl App {
         if changed {
             let img = annotate::render(&ed.base, ed.w, ed.h, &ed.marks);
             ed.tex.set(egui::ColorImage::from_rgba_unmultiplied([ed.w as usize, ed.h as usize], &img), egui::TextureOptions::LINEAR);
+        }
+        if qr {
+            if let Some(ed) = self.editor.as_ref() {
+                let (b, w, h) = (ed.base.clone(), ed.w, ed.h);
+                self.lire_qr_pixels(b, w, h);
+            }
         }
         if close {
             self.editor = None;
@@ -1326,6 +1376,28 @@ mod tests_v2 {
         let img = t.items.iter().find_map(|i| if let crate::tableau::Contenu::Image { img, .. } = i.c { Some(img) } else { None }).expect("image sur le tableau");
         assert_eq!(m.lire_image(id_tableau, img, None).unwrap().1, 4, "l'image reste, l'historique ne l'a plus");
         assert!(t.items.iter().any(|i| matches!(&i.c, crate::tableau::Contenu::Texte { texte, .. } if texte == "Note collée")));
+    }
+
+    /// Snippets enregistrés à part de l'historique ; panneau des QR codes.
+    #[test]
+    fn snippets_et_panneau_qr() {
+        let (ctx, mut a) = app("snipu");
+        a.ouvrir_snip(Some("Salut {champ:Nom}".into()));
+        for _ in 0..3 {
+            images(&ctx, &mut a, vec![]);
+        }
+        assert!(a.en_snippets());
+        a.snip_flush();
+        assert_eq!(crate::snippets::charger(&a.dir).unwrap().len(), 1);
+        a.fermer_snip();
+        assert!(a.snip.is_none());
+        a.on_job(Job::Qr(vec![]));
+        assert!(a.qr.is_none(), "rien de trouvé : pas de fenêtre");
+        a.on_job(Job::Qr(vec![crate::qr::Trouve { texte: "WIFI:S:x;P:y;;".into(), genre: crate::qr::Genre::Wifi }]));
+        for _ in 0..3 {
+            images(&ctx, &mut a, vec![]);
+        }
+        assert!(a.qr.is_some());
     }
 
     fn app(name: &str) -> (egui::Context, App) {

@@ -8,7 +8,9 @@ mod clip;
 mod crypt;
 mod drag;
 mod ocr;
+mod qr;
 mod secrets;
+mod snippets;
 mod store;
 mod tableau;
 mod transform;
@@ -582,6 +584,26 @@ fn main() {
                 std::process::exit(2)
             }
         }
+    }
+    // Pour le Lanceur : snippets (noms seulement ; copie du texte rempli ; import des siens)
+    if args.iter().any(|a| a == "--snippets") {
+        println!("{}", snippets::cli_liste(&data_dir()));
+        std::process::exit(0);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--snippet") {
+        let champs: Vec<(String, String)> = args.windows(2).filter(|w| w[0] == "--champ").filter_map(|w| w[1].split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
+        let ok = args.get(i + 1).is_some_and(|n| snippets::cli_copier(&data_dir(), n, &champs));
+        std::process::exit(if ok { 0 } else { 2 });
+    }
+    if args.iter().any(|a| a == "--snippets-importer") {
+        let dir = data_dir();
+        let mut v = snippets::charger(&dir).unwrap_or_default();
+        let n = std::fs::read(snippets::reglages_lanceur()).map_or(0, |b| snippets::importer_lanceur(&mut v, &b));
+        if n > 0 && snippets::enregistrer(&dir, &v).is_err() {
+            std::process::exit(2);
+        }
+        println!("{}", serde_json::json!({"v": 1, "importes": n}));
+        std::process::exit(0);
     }
     // Pour le Lanceur : recherche et copie, en lecture seule, sans fenêtre
     if let Some(i) = args.iter().position(|a| a == "--chercher") {

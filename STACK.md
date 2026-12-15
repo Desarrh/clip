@@ -19,6 +19,9 @@ Rust 2024 (rustc 1.99), egui 0.37 + winit 0.30 + softbuffer + `hdrshot-egui-back
 | `cartes.rs` | genre d'une carte (lien, commande, image, secret, JSON, fichier, texte), hauteur, placement en colonnes, jours et dates traduites |
 | `tableau.rs` | tableaux blancs : modèle (images, textes, traits), stockage chiffré (`tableaux\<id>.bin`, même clé que l'historique ; images copiées dans `tableaux\img`), dessin avec élagage des points, export PNG par le moteur logiciel d'egui |
 | `app/planche.rs` | interface des tableaux : outils (choisir, crayon, gomme, texte), annuler / rétablir par opérations, tiroir de l'historique, collage Ctrl+V, enregistrement automatique, fil de fond pour les images et l'export |
+| `snippets.rs` | snippets : variables (date avec décalage et format, presse-papiers, champs), stockage chiffré `snippets.bin` à part de l'historique, import du Lanceur, CLI `--snippets` (noms seulement) et `--snippet <nom> [--champ K=V]` |
+| `qr.rs` | lecture des QR codes (crate `rqrr`, sans `image`), classement lien / Wi-Fi / otpauth (secrets) / texte, seules les adresses http(s) s'ouvrent |
+| `app/snip.rs` | interface des snippets et fenêtre des QR codes lus |
 | `capture.rs` | image figée du bureau virtuel (BitBlt), overlay GDI de sélection (zone, fenêtre, écran) |
 | `drag.rs` | glisser-déposer OLE : objet de données du shell (`SHCreateDataObject`) avec CF_UNICODETEXT et CF_HDROP, `SHDoDragDrop` |
 | `annotate.rs` | flèche, cadre, flou (pixellisation) |
