@@ -731,6 +731,34 @@ mod tests {
         assert!(manque.is_empty(), "textes sans anglais : {manque:#?}");
     }
 
+    /// Vraie mise à jour (après publication) : l'exe de test, copié sous le nom de l'appli dans un
+    /// dossier isolé, se remplace par la release publiée. `cargo test --release essai_maj -- --ignored`
+    #[test]
+    #[ignore]
+    fn essai_maj_reelle() {
+        let dossier = std::env::temp_dir().join(format!("clip-essai-maj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dossier);
+        std::fs::create_dir_all(&dossier).unwrap();
+        let copie = dossier.join("Clip.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &copie).unwrap();
+        let st = std::process::Command::new(&copie).args(["tests::essai_maj_interne", "--ignored", "--exact", "--nocapture"]).env("CLIP_ESSAI_MAJ", "1").status().unwrap();
+        assert!(st.success(), "l'exe n'a pas pu se remplacer");
+        eprintln!("DOSSIER={}", dossier.display());
+    }
+
+    #[test]
+    #[ignore]
+    fn essai_maj_interne() {
+        if std::env::var_os("CLIP_ESSAI_MAJ").is_none() {
+            return;
+        }
+        let u = socle::update::Updater { current: "0.0.1", ..app::UPDATER };
+        let r = u.check().expect("recherche").expect("une version plus récente");
+        eprintln!("version trouvée : {}", r.tag);
+        let nouveau = u.install(&r, &|_| {}).expect("installation");
+        eprintln!("installé : {}", nouveau.display());
+    }
+
     /// `--chercher` pour le Lanceur : secrets jamais listés, aperçu sur une ligne, rapide sur 5 000 entrées.
     #[test]
     fn cli_chercher() {
