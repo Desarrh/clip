@@ -145,9 +145,8 @@ pub fn resoudre_nom(cli: bool) -> &'static str {
             std::env::set_var("APPDATA", bac.join("a"));
             std::env::set_var("LOCALAPPDATA", bac.join("l"));
         }
-        return "ClipTest";
     }
-    if socle::testmode::enabled() && std::env::var_os("SOCLE_RENOMMAGE").is_none() {
+    if cfg!(test) || socle::testmode::enabled() && std::env::var_os("SOCLE_RENOMMAGE").is_none() {
         return "ClipTest";
     }
     if cli && socle::instance::tourne("Memoire") {
