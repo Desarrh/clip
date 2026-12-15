@@ -136,6 +136,17 @@ pub fn nom_reglages() -> &'static str {
 /// `cli` : commandes sans fenêtre (Bilan, Lanceur) : pas d'attente, l'ancien nom tant qu'une
 /// instance « Memoire » tourne (elle tient le journal ouvert).
 pub fn resoudre_nom(cli: bool) -> &'static str {
+    // `cargo test` : jamais les dossiers de l'utilisateur (les tests enregistrent des réglages)
+    #[cfg(test)]
+    {
+        let bac = std::env::temp_dir().join(format!("clip-essais-{}", std::process::id()));
+        // SAFETY : appelé une seule fois, avant que les tests ne lisent ces variables (App::new)
+        unsafe {
+            std::env::set_var("APPDATA", bac.join("a"));
+            std::env::set_var("LOCALAPPDATA", bac.join("l"));
+        }
+        return "ClipTest";
+    }
     if socle::testmode::enabled() && std::env::var_os("SOCLE_RENOMMAGE").is_none() {
         return "ClipTest";
     }
@@ -247,6 +258,7 @@ fn now() -> i64 {
 
 impl App {
     pub fn new(ctx: &egui::Context, mut s: Settings, dir: PathBuf, wake: Wake) -> Self {
+        let _ = nom_reglages(); // en test : met d'abord APPDATA à l'abri
         theme::install_fonts_with(ctx, theme::FontOptions { bold: true, ..Default::default() });
         theme::install_display(ctx);
         let ancien = s.sombre.take();
