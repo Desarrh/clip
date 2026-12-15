@@ -391,14 +391,18 @@ impl App {
         let mut o = self.hab.palette_base();
         o.accent = hp.accent;
         o.on_accent = hp.on_accent;
-        if sombre {
+        // un thème reçu d'une autre appli, ou les couleurs choisies à la main, passent avant le brun de Clip
+        let recu = self.hab.apparence.aspect.is_some() || self.hab.mode_theme() == ModeTheme::Perso;
+        if sombre && !recu {
             o = chaud(o);
         }
         o.sel_bg = theme::blend(o.surface, o.accent, if sombre { 0.30 } else { 0.22 });
         // fenêtres par-dessus (Réglages, palette, aperçu) : opaques, aux tons de Mémoire
         o.popup = o.surface;
         self.opaque = o;
-        self.pal = if self.hab.avec_image() {
+        self.pal = if self.hab.avec_image() && recu {
+            hp
+        } else if self.hab.avec_image() {
             // surfaces translucides de l'habillage, mais aux tons de Mémoire (brun chaud en sombre)
             let mut h = hp;
             let a = |c: Color32, o: Color32| o.gamma_multiply(c.a() as f32 / 255.0);
@@ -1501,6 +1505,40 @@ mod tests_v2 {
         let ctx = egui::Context::default();
         let a = App::new(&ctx, Settings { ocr: false, ..Default::default() }, store::tests::tmp(name), Arc::new(|_| {}));
         (ctx, a)
+    }
+
+    /// Un thème importé passe avant le brun et les coins de Clip, et remplace un fond « Image » sans image.
+    /// Thème d'essai : `C:\Dev\maquettes\socle-072\Socle` (copié, jamais modifié) ; ignoré s'il manque.
+    #[test]
+    fn theme_importe_prime_sur_clip() {
+        let src = std::path::Path::new(r"C:\Dev\maquettes\socle-072\Socle\themes\Essai.json");
+        if !src.exists() {
+            return;
+        }
+        let dir = store::tests::tmp("theme-importe");
+        let socle = dir.join("Socle");
+        std::fs::create_dir_all(socle.join("themes")).unwrap();
+        std::fs::copy(src, socle.join("themes").join("Essai.json")).unwrap();
+        let ctx = egui::Context::default();
+        let mut s = Settings { ocr: false, ..Default::default() };
+        // état de départ de l'utilisateur : fond « Image » sans image, thème sombre, autres coins
+        s.apparence.theme = Some(ModeTheme::Sombre);
+        s.apparence.arrondi = Some(20);
+        s.apparence.fond = Some(serde_json::from_str(r#"{"source":{"type":"image","chemin":""}}"#).unwrap());
+        let mut a = App::new(&ctx, s, dir.join("d"), Arc::new(|_| {}));
+        a.hab.set_dossier_socle(socle.clone());
+        a.hab.set_dossier_cache("ClipTestTheme");
+        a.hab.importer_theme(&ctx, &socle.join("themes").join("Essai.json")).expect("import");
+        assert_eq!(a.hab.arrondi(), 12);
+        assert!(a.hab.apparence.aspect.is_some());
+        let chemin = format!("{:?}", a.hab.fond_affiche().source);
+        assert!(chemin.contains("image") && !chemin.contains("chemin: \"\""), "fond : {chemin}");
+        a.hab_vu = None;
+        a.couleurs(&ctx);
+        assert_ne!(a.opaque.bg, theme::hex(0x14110D), "le brun de Clip ne doit pas passer avant le thème reçu");
+        assert!(a.hab.modifie());
+        a.s.apparence = a.hab.apparence.clone();
+        assert_eq!(a.s.apparence.arrondi, Some(12));
     }
 
     /// Démarrage caché avec Windows : une capture arrivait avant toute image dessinée, et était perdue.
