@@ -1,6 +1,6 @@
 [package]
 name = "memoire"
-version = "0.12.3"
+version = "0.12.4"
 edition = "2024"
 description = "Long-memory clipboard and screenshot tool for Windows, with local OCR"
 license = "GPL-3.0-or-later"
@@ -23,7 +23,7 @@ chacha20poly1305 = "0.10"
 rqrr = { version = "0.10", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 windows = { version = "0.62", features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Globalization", "Foundation", "Foundation_Collections", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Memory", "Win32_System_SystemServices", "Win32_Graphics_Gdi", "Win32_System_Com_StructuredStorage"] }
-socle = { git = "https://github.com/Desarrh/socle", tag = "v0.7.3", default-features = false, features = ["ui", "settings", "crash", "instance", "testmode", "habillage", "update"] }
+socle = { git = "https://github.com/Desarrh/socle", tag = "v0.7.4", default-features = false, features = ["ui", "settings", "crash", "instance", "testmode", "habillage", "update"] }
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading",
   "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_LibraryLoader",
