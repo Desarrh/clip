@@ -17,6 +17,8 @@ Rust 2024 (rustc 1.99), egui 0.37 + winit 0.30 + softbuffer + `hdrshot-egui-back
 | `app.rs` | état de l'interface : filtrage par jour et recherche (`socle::fuzzy`), actions, Ctrl+K, éditeur d'annotation ; thread OCR en priorité basse |
 | `app/fil.rs` | dessin de l'historique : en-tête, filtres, jour affiché, cartes en colonnes, aperçu en grand, fenêtre Apparence |
 | `cartes.rs` | genre d'une carte (lien, commande, image, secret, JSON, fichier, texte), hauteur, placement en colonnes, jours et dates traduites |
+| `tableau.rs` | tableaux blancs : modèle (images, textes, traits), stockage chiffré (`tableaux\<id>.bin`, même clé que l'historique ; images copiées dans `tableaux\img`), dessin avec élagage des points, export PNG par le moteur logiciel d'egui |
+| `app/planche.rs` | interface des tableaux : outils (choisir, crayon, gomme, texte), annuler / rétablir par opérations, tiroir de l'historique, collage Ctrl+V, enregistrement automatique, fil de fond pour les images et l'export |
 | `capture.rs` | image figée du bureau virtuel (BitBlt), overlay GDI de sélection (zone, fenêtre, écran) |
 | `drag.rs` | glisser-déposer OLE : objet de données du shell (`SHCreateDataObject`) avec CF_UNICODETEXT et CF_HDROP, `SHDoDragDrop` |
 | `annotate.rs` | flèche, cadre, flou (pixellisation) |

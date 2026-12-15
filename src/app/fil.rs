@@ -26,24 +26,24 @@ fn id_raccourcis() -> Id {
     Id::unique("memoire-raccourcis")
 }
 
-fn f(t: f32) -> FontId {
+pub(super) fn f(t: f32) -> FontId {
     FontId::proportional(t)
 }
-fn fb(t: f32) -> FontId {
+pub(super) fn fb(t: f32) -> FontId {
     FontId::new(t, theme::bold())
 }
 fn mono(t: f32) -> FontId {
     FontId::monospace(t)
 }
-fn cr(r: f32) -> CornerRadius {
+pub(super) fn cr(r: f32) -> CornerRadius {
     CornerRadius::same(r.round().clamp(0.0, 255.0) as u8)
 }
 
-fn texte(ui: &Ui, pos: Pos2, al: Align2, s: &str, font: FontId, c: Color32) -> Rect {
+pub(super) fn texte(ui: &Ui, pos: Pos2, al: Align2, s: &str, font: FontId, c: Color32) -> Rect {
     ui.painter().text(pos, al, s, font, c)
 }
 
-fn icone(ui: &Ui, c: Pos2, taille: f32, ic: Icon, col: Color32) {
+pub(super) fn icone(ui: &Ui, c: Pos2, taille: f32, ic: Icon, col: Color32) {
     icons::paint(ui.painter(), Rect::from_center_size(c, vec2(taille, taille)), ic, col);
 }
 
@@ -242,6 +242,14 @@ impl App {
         icone(ui, ap.center(), 18.0, Icon::Settings, if ra.hovered() || self.apparence { p.accent } else { p.muted });
         if ra.clicked() {
             self.apparence = !self.apparence;
+        }
+        // tableaux blancs
+        let tb = Rect::from_center_size(pos2(ap.center().x - 46.0, ap.center().y), vec2(38.0, 38.0));
+        let rt = ui.interact(tb, Id::unique("tableaux"), Sense::click()).on_hover_text(tr!("Tableaux blancs (Ctrl+B)"));
+        anim::fond(ui, tb, &rt, false, p.hover_bg, p.sel_bg, cr(19.0));
+        icone(ui, tb.center(), 18.0, Icon::Grid, if rt.hovered() { p.accent } else { p.muted });
+        if rt.clicked() {
+            self.ouvrir_planche();
         }
 
         // recherche (dans tout l'historique)
@@ -813,6 +821,9 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
             self.help = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.ouvrir_planche();
         }
     }
 

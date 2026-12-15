@@ -10,6 +10,7 @@ mod drag;
 mod ocr;
 mod secrets;
 mod store;
+mod tableau;
 mod transform;
 mod watch;
 
@@ -198,7 +199,7 @@ impl Runner {
         let Some(app) = self.app.as_mut() else { return };
         let out = std::mem::take(&mut app.out);
         if out.quit {
-            app.save_settings();
+            app.fin();
             watch::stop();
             std::process::exit(0);
         }
@@ -293,7 +294,7 @@ impl Runner {
         if self.capturing || socle::testmode::enabled() {
             return;
         }
-        if self.app.as_ref().is_some_and(|a| a.editing()) {
+        if self.app.as_ref().is_some_and(|a| a.editeur_ouvert()) {
             return self.focus();
         }
         let was_visible = self.visible;
@@ -449,7 +450,7 @@ impl ApplicationHandler<UserEvent> for Runner {
                 watch::Event::Capture => self.start_capture(),
                 watch::Event::Quit => {
                     if let Some(a) = self.app.as_mut() {
-                        a.save_settings();
+                        a.fin();
                     }
                     watch::stop();
                     std::process::exit(0);
@@ -502,7 +503,7 @@ impl ApplicationHandler<UserEvent> for Runner {
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         if let Some(a) = self.app.as_mut() {
-            a.save_settings();
+            a.fin();
         }
         watch::stop();
     }

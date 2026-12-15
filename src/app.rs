@@ -2,6 +2,7 @@
 //! épingles) et éditeur de capture. Le dessin du fil est dans `app/fil.rs`.
 
 mod fil;
+mod planche;
 
 use crate::annotate::{self, Mark, Tool};
 use crate::capture::Shot;
@@ -82,6 +83,10 @@ pub enum Job {
     Thumb(u64, Vec<u8>, u32, u32),
     Shot(Option<Shot>),
     Info(String, bool),
+    /// image d'un tableau prête à l'affichage : (tableau, image, pixels, largeur, hauteur)
+    TabImage(u64, u64, Vec<u8>, u32, u32),
+    /// export d'un tableau : (pixels, copier ?, nom du tableau)
+    TabExport(Option<(Vec<u8>, u32, u32)>, bool, String),
 }
 
 pub type Wake = Arc<dyn Fn(Job) + Send + Sync>;
@@ -172,6 +177,8 @@ pub struct App {
     comptes: [usize; 6],
     /// aperçu en grand de l'entrée choisie
     detail: bool,
+    /// tableau blanc ouvert (rien n'est chargé tant qu'on ne l'ouvre pas)
+    planche: Option<Box<planche::Planche>>,
     /// vue de l'image en grand : (id de l'entrée, zoom (1 = ajusté à la fenêtre), décalage en pixels)
     vue: (u64, f32, egui::Vec2),
     /// fenêtre « Apparence » ouverte
@@ -267,6 +274,7 @@ impl App {
             sections: Vec::new(),
             comptes: [0; 6],
             detail: false,
+            planche: None,
             vue: (0, 1.0, egui::Vec2::ZERO),
             apparence: false,
             suspendu: false,
@@ -325,6 +333,7 @@ impl App {
 
     pub fn save_settings(&mut self) {
         let _ = self.saver.flush(nom_reglages(), &self.s);
+        self.planche_flush();
     }
 
     /// La fenêtre vient d'être (ré)affichée pour l'historique.
@@ -386,7 +395,13 @@ impl App {
         self.hab_vu = Some((hp, ctx.global_style().visuals.window_fill));
     }
 
+    /// L'éditeur de capture ou un tableau est ouvert : la fenêtre garde son contenu.
     pub fn editing(&self) -> bool {
+        self.editor.is_some() || self.planche.is_some()
+    }
+
+    /// L'éditeur de capture seul (une nouvelle capture reste possible depuis un tableau).
+    pub fn editeur_ouvert(&self) -> bool {
         self.editor.is_some()
     }
 
@@ -474,6 +489,8 @@ impl App {
             // annulée : la fenêtre est déjà cachée (un `hide` en attente refermerait la prochaine ouverture)
             Job::Shot(None) => {}
             Job::Info(m, err) => self.toast(m, err),
+            Job::TabImage(b, i, px, w, h) => self.planche_image(b, i, px, w, h),
+            Job::TabExport(r, copier, nom) => self.planche_export(r, copier, nom),
         }
     }
 
@@ -746,6 +763,7 @@ impl App {
             Command::new("reveler", tr!("Révéler le secret")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.secret)),
             Command::new("ocr", tr!("Copier le texte de l'image")).group(tr!("Entrée")).keys("Ctrl+Maj+C").icon(Icon::TextFile).enabled(e.is_some_and(|e| e.kind == Kind::Image && !e.text.trim().is_empty())),
             Command::new("explorer", tr!("Afficher dans l'explorateur")).group(tr!("Entrée")).keys("Ctrl+E").icon(Icon::Folder).enabled(e.is_some_and(|e| Self::file_of(e).is_some())),
+            Command::new("tableaux", tr!("Tableaux blancs")).group("Clip").keys("Ctrl+B").icon(Icon::Grid),
             Command::new("agrandir", tr!("Ouvrir l'entrée en grand")).group(tr!("Entrée")).keys(tr!("Espace")).icon(Icon::Eye).enabled(e.is_some()),
             Command::new("annoter", tr!("Annoter l'image")).group(tr!("Entrée")).icon(Icon::Edit).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
             Command::new("jour_avant", tr!("Jour précédent")).group(tr!("Jours")).keys("Alt+←").icon(Icon::ChevronLeft),
@@ -783,6 +801,7 @@ impl App {
         }
         match id {
             "agrandir" => self.detail = sel.is_some() && !self.detail,
+            "tableaux" => self.ouvrir_planche(),
             "annoter" => {
                 if let Some(i) = sel {
                     self.annoter(i)
@@ -898,6 +917,7 @@ impl App {
             self.scene = true;
             match std::env::var("MEMOIRE_SCENE").unwrap_or_default().as_str() {
                 "detail" => self.detail = true,
+                "tableau" => self.scene_tableau(),
                 "apparence" => self.apparence = true,
                 "palette" => self.palette.open_with("pin"),
                 "jour-1" => {
@@ -937,6 +957,8 @@ impl App {
         }
         if self.editor.is_some() {
             self.draw_editor(ui);
+        } else if self.planche.is_some() {
+            self.draw_planche(ui);
         } else {
             self.draw_history(ui);
         }
@@ -1245,6 +1267,65 @@ mod tests_v2 {
             images(&ctx, &mut a, vec![click(false)]);
         }
         assert_eq!(a.vue.1, 1.0, "double-clic : retour à l'ajustement");
+    }
+
+    fn souris(ctx: &egui::Context, a: &mut App, de: egui::Pos2, vers: &[egui::Pos2]) {
+        let bouton = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        images(ctx, a, vec![egui::Event::PointerMoved(de)]);
+        images(ctx, a, vec![bouton(de, true)]);
+        for p in vers {
+            images(ctx, a, vec![egui::Event::PointerMoved(*p)]);
+        }
+        images(ctx, a, vec![bouton(*vers.last().unwrap_or(&de), false)]);
+        images(ctx, a, vec![]);
+    }
+
+    /// Tableau blanc : rien sur le disque avant l'ouverture ; crayon, annuler / rétablir, texte collé,
+    /// gomme, enregistrement ; une image posée survit à sa suppression de l'historique.
+    #[test]
+    fn tableau_blanc() {
+        let (ctx, mut a) = app("planche");
+        let dir = a.dir.clone();
+        assert!(a.planche.is_none() && !dir.join("tableaux").exists(), "rien de chargé ni créé avant l'ouverture");
+        a.ouvrir_planche();
+        for _ in 0..3 {
+            images(&ctx, &mut a, vec![]);
+        }
+        let c = a.planche.as_ref().unwrap().canvas.center();
+        // crayon : un trait
+        souris(&ctx, &mut a, c, &[c + vec2(30.0, 10.0), c + vec2(60.0, -10.0), c + vec2(90.0, 20.0)]);
+        assert_eq!(a.planche.as_ref().unwrap().t.items.len(), 1, "un trait");
+        // annuler / rétablir (Ctrl+Z, Ctrl+Y)
+        let ctrl = |k| egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+        images(&ctx, &mut a, vec![ctrl(egui::Key::Z)]);
+        assert!(a.planche.as_ref().unwrap().t.items.is_empty(), "annulé");
+        images(&ctx, &mut a, vec![ctrl(egui::Key::Y)]);
+        assert_eq!(a.planche.as_ref().unwrap().t.items.len(), 1, "rétabli");
+        // texte collé à l'endroit du pointeur
+        images(&ctx, &mut a, vec![egui::Event::PointerMoved(c + vec2(-100.0, 80.0))]);
+        images(&ctx, &mut a, vec![egui::Event::Paste("Note collée".into())]);
+        assert_eq!(a.planche.as_ref().unwrap().t.items.len(), 2);
+        // gomme : repasser sur le trait l'efface
+        a.planche.as_mut().unwrap().outil = planche::Outil::Gomme;
+        souris(&ctx, &mut a, c + vec2(20.0, 6.0), &[c + vec2(32.0, 10.0), c + vec2(60.0, -10.0)]);
+        let n_traits = a.planche.as_ref().unwrap().t.items.iter().filter(|i| matches!(i.c, crate::tableau::Contenu::Trait { .. })).count();
+        assert_eq!(n_traits, 0, "trait effacé");
+        // une image de l'historique posée sur le tableau survit à sa suppression de l'historique
+        let rd = store::ImageReader::new(&dir).unwrap();
+        let st = a.store.as_mut().unwrap();
+        let (im, _) = st.add(Entry { kind: Kind::Image, w: 4, h: 2, hash: 77, t: now(), ..Default::default() });
+        rd.save(im, &[200u8; 4 * 2 * 4], 4, 2).unwrap();
+        let mut pl = a.planche.take().unwrap();
+        a.poser_entree(&mut pl, im, pos2(0.0, 0.0));
+        a.planche = Some(pl);
+        a.store.as_mut().unwrap().delete(im);
+        let id_tableau = a.planche.as_ref().unwrap().id;
+        a.fin(); // attend les copies et l'enregistrement
+        let m = crate::tableau::Magasin::ouvrir(&dir).unwrap();
+        let t = m.charger(id_tableau).unwrap();
+        let img = t.items.iter().find_map(|i| if let crate::tableau::Contenu::Image { img, .. } = i.c { Some(img) } else { None }).expect("image sur le tableau");
+        assert_eq!(m.lire_image(id_tableau, img, None).unwrap().1, 4, "l'image reste, l'historique ne l'a plus");
+        assert!(t.items.iter().any(|i| matches!(&i.c, crate::tableau::Contenu::Texte { texte, .. } if texte == "Note collée")));
     }
 
     fn app(name: &str) -> (egui::Context, App) {
