@@ -1056,6 +1056,16 @@ impl App {
         self.maj.terminee()
     }
 
+    /// Le socle prévient la boucle d'événements à chaque avancée de l'installation.
+    pub fn reveiller_maj(&mut self, f: impl Fn() + Send + Sync + 'static) {
+        self.maj.reveiller_par(f);
+    }
+
+    /// L'installation a échoué.
+    pub fn maj_echec(&self) -> bool {
+        matches!(self.maj.etat(), socle::update::Etat::Echec(_))
+    }
+
     /// Entrée « Mettre à jour » du menu de la zone de notification.
     pub fn installer_maj(&self) {
         self.maj.installer(&self.ctx);

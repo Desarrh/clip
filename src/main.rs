@@ -47,6 +47,8 @@ enum UserEvent {
     Front,
     /// Copper demande la fermeture (mise à jour de toutes les applis) : enregistrer et quitter
     Fermer,
+    /// la mise à jour a avancé (fenêtre cachée : egui n'annonce pas les demandes d'image suivantes)
+    MajReveil,
 }
 
 struct Runner {
@@ -383,6 +385,10 @@ impl ApplicationHandler<UserEvent> for Runner {
                 let _ = px.send_event(UserEvent::Job(j));
             });
             let mut a = app::App::new(&self.ctx, s, data_dir(), wake);
+            let px = self.proxy.clone();
+            a.reveiller_maj(move || {
+                let _ = px.send_event(UserEvent::MajReveil);
+            });
             a.hwnd = hwnd;
             let r = renderer.clone();
             a.donner_fenetre(hwnd, move |px, w, h| {
@@ -468,6 +474,16 @@ impl ApplicationHandler<UserEvent> for Runner {
             }
             UserEvent::Front => self.show(true),
             UserEvent::Fermer => self.quitter(),
+            UserEvent::MajReveil => {
+                let Some(a) = self.app.as_mut() else { return };
+                if a.maj_tick(&self.ctx) {
+                    self.quitter();
+                }
+                // échec fenêtre cachée : on la montre, le bandeau dit pourquoi
+                if !self.visible && a.maj_echec() {
+                    self.focus();
+                }
+            }
             UserEvent::Watch(e) => match e {
                 watch::Event::Copied(c) => {
                     if let Some(a) = self.app.as_mut() {
