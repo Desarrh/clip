@@ -105,6 +105,11 @@ fn nom_carte(g: Genre, e: &Entry) -> &'static str {
     if g == Genre::Image && e.src == "Capture" { tr!("Capture") } else { g.nom() }
 }
 
+/// Teinte de l'indicateur de zoom, lisible sur le fond de l'image.
+fn p_texte_zoom(sombre: bool) -> Color32 {
+    if sombre { Color32::WHITE.gamma_multiply(0.7) } else { Color32::BLACK.gamma_multiply(0.6) }
+}
+
 /// Bouton de l'aperçu en grand (maquette B) : pilule d'accent avec texte pour l'action
 /// principale, rond avec icône et infobulle pour les autres.
 fn bouton(ui: &mut Ui, p: &Palette, ic: Icon, label: &str, principal: bool, actif: bool) -> egui::Response {
@@ -452,16 +457,16 @@ impl App {
                     self.hab.marquer(ui.ctx(), r.intersect(vis), self.hab.arrondi() as f32);
                 }
                 self.carte(ui, i, r, sel, hov);
-                // agrandir : petit bouton au survol (ou sur la carte choisie)
-                if resp.hovered() || i == self.sel {
-                    let b = Rect::from_center_size(pos2(r.right() - if i < 9 { 56.0 } else { 26.0 }, r.top() + 19.0), vec2(22.0, 20.0));
-                    let rb = ui.interact(b, Id::unique(("agrandir", id)), Sense::click()).on_hover_text(tr!("Ouvrir en grand (Espace)"));
-                    anim::fond(ui, b, &rb, false, p.hover_bg, p.hover_bg, cr(5.0));
-                    icone(ui, b.center(), 12.0, Icon::Fullscreen, if rb.hovered() { p.accent } else { t.discret });
-                    if rb.clicked() {
-                        agrandir = Some(i);
-                        continue;
-                    }
+                // aperçu : l'œil est toujours là (un bouton qui n'apparaît qu'au survol disparaissait
+                // dès que la souris arrivait dessus, et il fallait cliquer deux fois)
+                let b = self.rect_oeil(r, i);
+                let rb = ui.interact(b, Id::unique(("agrandir", id)), Sense::click()).on_hover_text(tr!("Aperçu en grand (Espace)"));
+                let (fond, trait_) = if rb.hovered() { (p.accent, p.on_accent) } else { (t.pastille, p.accent) };
+                ui.painter().rect_filled(b, cr(13.0), fond);
+                icone(ui, b.center(), 19.0, Icon::Eye, trait_);
+                if rb.clicked() {
+                    agrandir = Some(i);
+                    continue;
                 }
                 if self.infos[i].0 == Genre::Secret && !self.revealed.contains(&id) {
                     resp.clone().on_hover_text(tr!("Révéler : Ctrl+R"));
@@ -513,6 +518,13 @@ impl App {
         }
     }
 
+    /// Bouton œil d'une carte (aperçu en grand), dans l'en-tête, à gauche du numéro Alt+n.
+    pub(super) fn rect_oeil(&self, r: Rect, i: usize) -> Rect {
+        let (k, dd) = (self.hab.apparence.taille_texte, self.hab.densite() - 1.0);
+        let hy = r.top() + (20.0 * k + 8.0 * dd).round();
+        Rect::from_center_size(pos2(r.right() - if i < 9 { 58.0 } else { 26.0 }, hy), vec2(32.0, 26.0))
+    }
+
     /// Marge gauche et droite, à la densité choisie.
     fn marge(&self) -> f32 {
         (MARGE * self.hab.densite()).round()
@@ -550,16 +562,14 @@ impl App {
             ui.painter().rect_filled(b, cr(5.0), t.pastille);
             texte(ui, b.center(), Align2::CENTER_CENTER, &(i + 1).to_string(), fb(11.0), p.muted);
         }
-        let qx = if i < 9 { r.right() - 44.0 } else { r.right() - 14.0 };
+        let qx = self.rect_oeil(r, i).left() - 8.0;
         let auj = chrono::Local::now().date_naive();
         let quand = if d == auj {
             tr!("il y a {t}", t = socle::ui::ago((now() - e.t) as f32))
         } else {
             chrono::DateTime::from_timestamp(e.t, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
         };
-        // le bouton « agrandir » prend la place de l'heure au survol
-        let ouvert = hov > 0.01 || i == self.sel;
-        let q = if ouvert { Rect::from_center_size(pos2(qx - 12.0, hy), vec2(22.0, 20.0)) } else { texte(ui, pos2(qx, hy), Align2::RIGHT_CENTER, &quand, f(11.5), if e.pinned { p.accent } else { t.discret }) };
+        let q = texte(ui, pos2(qx, hy), Align2::RIGHT_CENTER, &quand, f(11.5), if e.pinned { p.accent } else { t.discret });
         if e.pinned {
             icone(ui, pos2(q.left() - 12.0, hy), 13.0, Icon::Pin, p.accent);
         }
@@ -736,6 +746,16 @@ impl App {
         if espace || grand {
             self.run_command("agrandir");
         }
+        // aperçu ouvert : ← → passent à l'entrée précédente / suivante (la recherche est cachée derrière)
+        if self.detail {
+            let (g, d) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowLeft), i.consume_key(Modifiers::NONE, Key::ArrowRight)));
+            if g && self.sel > 0 {
+                self.sel -= 1;
+            }
+            if d && self.sel + 1 < n {
+                self.sel += 1;
+            }
+        }
         if down && self.sel + 1 < n {
             self.sel += 1;
             self.scroll_to_sel = true;
@@ -842,6 +862,16 @@ impl App {
         if rf.clicked() {
             self.detail = false;
         }
+        for (dx, ic, tip, delta) in [(-1.0, Icon::ArrowRight, tr!("Suivant (→)"), 1isize), (-2.0, Icon::ArrowLeft, tr!("Précédent (←)"), -1isize)] {
+            let b = Rect::from_center_size(pos2(r.right() - 14.0 + dx * 34.0, r.top() + 8.0), vec2(28.0, 28.0));
+            let rb = ui.interact(b, Id::unique(("detail-nav", delta)), Sense::click()).on_hover_text(tip);
+            anim::fond(ui, b, &rb, false, p.hover_bg, p.hover_bg, cr(14.0));
+            let ok = if delta < 0 { self.sel > 0 } else { self.sel + 1 < self.results.len() };
+            icons::paint(ui.painter(), b.shrink(6.0), ic, if ok { p.text } else { p.muted.gamma_multiply(0.4) });
+            if rb.clicked() && ok {
+                self.sel = (self.sel as isize + delta) as usize;
+            }
+        }
         let when = chrono::DateTime::from_timestamp(e.created, 0).map(|d| d.with_timezone(&chrono::Local).format(tr!("%d/%m/%Y %H:%M")).to_string()).unwrap_or_default();
         let mut meta = format!("{when}  ·  {}", src_label(&e.src));
         if e.kind == Kind::Image {
@@ -864,9 +894,12 @@ impl App {
             _ => {
                 egui::Frame::new().fill(p.code).corner_radius(cr(14.0)).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    egui::ScrollArea::both().id_salt("detail-texte").auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("detail-texte").auto_shrink([false, false]).show(ui, |ui| {
                         let shown: String = e.text.chars().take(100_000).collect();
-                        ui.add(egui::Label::new(egui::RichText::new(shown).monospace().size(13.0).color(p.text)).selectable(true).wrap_mode(egui::TextWrapMode::Wrap));
+                        // à la taille du texte choisie dans les réglages ; à chasse fixe pour le code
+                        let t = 18.0 * self.hab.apparence.taille_texte;
+                        let rt = if matches!(g, Genre::Commande | Genre::Json | Genre::Fichier) { egui::RichText::new(shown).monospace().size(t - 2.0) } else { egui::RichText::new(shown).size(t) };
+                        ui.add(egui::Label::new(rt.color(p.text)).selectable(true).wrap_mode(egui::TextWrapMode::Wrap));
                     });
                 });
             }
@@ -921,6 +954,45 @@ impl App {
         }
     }
 
+    /// Image dans `zone` : ajustée à la fenêtre (agrandie jusqu'à 3 ×), molette = zoom vers le
+    /// pointeur, glisser = déplacer, double-clic = revenir à l'ajustement.
+    fn image_zoomable(&mut self, ui: &mut Ui, id: u64, tex: &egui::TextureHandle, zone: Rect) {
+        if self.vue.0 != id {
+            self.vue = (id, 1.0, egui::Vec2::ZERO);
+        }
+        let resp = ui.interact(zone, Id::unique("detail-image"), Sense::click_and_drag());
+        let s = tex.size_vec2();
+        let ajuste = (zone.width() / s.x).min(zone.height() / s.y).min(3.0);
+        let (mut zoom, mut pan) = (self.vue.1, self.vue.2);
+        if let Some(ptr) = resp.hover_pos() {
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            if dy != 0.0 {
+                let nouveau = (zoom * (dy * 0.0018).exp()).clamp(1.0, 40.0);
+                // le point sous le pointeur reste fixe
+                let c = zone.center() + pan;
+                let v = (ptr - c) / (ajuste * zoom);
+                zoom = nouveau;
+                pan = ptr - v * (ajuste * zoom) - zone.center();
+            }
+        }
+        pan += resp.drag_delta();
+        if resp.double_clicked() {
+            (zoom, pan) = (1.0, egui::Vec2::ZERO);
+        }
+        // l'image ne sort jamais entièrement de la zone
+        let taille = s * ajuste * zoom;
+        let lim = ((taille - zone.size()) / 2.0).max(egui::Vec2::ZERO);
+        pan = pan.clamp(-lim, lim);
+        self.vue = (id, zoom, pan);
+        let ir = Rect::from_center_size(zone.center() + pan, taille);
+        let pt = ui.painter().with_clip_rect(zone);
+        pt.image(tex.id(), ir, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        if zoom > 1.0 {
+            texte(ui, pos2(zone.right() - 12.0, zone.bottom() - 14.0), Align2::RIGHT_CENTER, &format!("{} %", (ajuste * zoom * 100.0).round()), fb(11.5), p_texte_zoom(self.opaque.dark));
+            ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        }
+    }
+
     fn corps_image(&mut self, ui: &mut Ui, e: &Entry, corps: Rect) {
         let p = self.opaque;
         if self.preview.as_ref().is_none_or(|p| p.0 != e.id) && self.preview_wanted != e.id {
@@ -940,10 +1012,9 @@ impl App {
         let zone = Rect::from_min_max(corps.min, pos2(corps.right(), corps.bottom() - ocr_h - if ocr_h > 0.0 { 12.0 } else { 0.0 }));
         match self.preview.as_ref().filter(|p| p.0 == e.id) {
             Some((_, tex)) => {
-                let s = tex.size_vec2();
-                let k = (zone.width() / s.x).min(zone.height() / s.y).min(1.0);
-                let ir = Rect::from_min_size(pos2(zone.center().x - s.x * k / 2.0, zone.top()), s * k);
-                egui::Image::new((tex.id(), ir.size())).corner_radius(cr(14.0)).paint_at(ui, ir);
+                let tex = tex.clone();
+                ui.painter().rect_filled(zone, cr(14.0), p.soft);
+                self.image_zoomable(ui, e.id, &tex, zone);
             }
             None => {
                 ui.painter().rect_filled(zone, cr(14.0), p.soft);

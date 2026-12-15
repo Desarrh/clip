@@ -172,6 +172,8 @@ pub struct App {
     comptes: [usize; 6],
     /// aperçu en grand de l'entrée choisie
     detail: bool,
+    /// vue de l'image en grand : (id de l'entrée, zoom (1 = ajusté à la fenêtre), décalage en pixels)
+    vue: (u64, f32, egui::Vec2),
     /// fenêtre « Apparence » ouverte
     apparence: bool,
     /// raccourcis globaux suspendus : un raccourci est en cours de saisie dans les réglages
@@ -265,6 +267,7 @@ impl App {
             sections: Vec::new(),
             comptes: [0; 6],
             detail: false,
+            vue: (0, 1.0, egui::Vec2::ZERO),
             apparence: false,
             suspendu: false,
             scene: false,
@@ -743,7 +746,7 @@ impl App {
             Command::new("reveler", tr!("Révéler le secret")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.secret)),
             Command::new("ocr", tr!("Copier le texte de l'image")).group(tr!("Entrée")).keys("Ctrl+Maj+C").icon(Icon::TextFile).enabled(e.is_some_and(|e| e.kind == Kind::Image && !e.text.trim().is_empty())),
             Command::new("explorer", tr!("Afficher dans l'explorateur")).group(tr!("Entrée")).keys("Ctrl+E").icon(Icon::Folder).enabled(e.is_some_and(|e| Self::file_of(e).is_some())),
-            Command::new("agrandir", tr!("Ouvrir l'entrée en grand")).group(tr!("Entrée")).keys(tr!("Espace")).icon(Icon::Fullscreen).enabled(e.is_some()),
+            Command::new("agrandir", tr!("Ouvrir l'entrée en grand")).group(tr!("Entrée")).keys(tr!("Espace")).icon(Icon::Eye).enabled(e.is_some()),
             Command::new("annoter", tr!("Annoter l'image")).group(tr!("Entrée")).icon(Icon::Edit).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
             Command::new("jour_avant", tr!("Jour précédent")).group(tr!("Jours")).keys("Alt+←").icon(Icon::ChevronLeft),
             Command::new("jour_apres", tr!("Jour suivant")).group(tr!("Jours")).keys("Alt+→").icon(Icon::ChevronRight),
@@ -1182,6 +1185,67 @@ mod tests {
 #[cfg(test)]
 mod tests_v2 {
     use super::*;
+
+    fn images(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) {
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 620.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| a.frame(ui)).textures_delta.clear();
+    }
+
+    /// Le bouton œil s'ouvre en UN clic, même sur une carte qui n'est ni choisie ni survolée
+    /// (avant, il disparaissait dès que la souris arrivait dessus : deux clics).
+    #[test]
+    fn oeil_un_seul_clic() {
+        let (ctx, mut a) = app("oeil");
+        for s in ["un", "deux", "trois"] {
+            a.store.as_mut().unwrap().add(Entry { text: s.into(), hash: store::hash(s.as_bytes()), t: now(), ..Default::default() });
+        }
+        for _ in 0..3 {
+            images(&ctx, &mut a, vec![]);
+        }
+        assert_eq!(a.sel, 0);
+        let cible = a.rect_oeil(a.rows[2], 2).center();
+        images(&ctx, &mut a, vec![egui::Event::PointerMoved(cible)]);
+        images(&ctx, &mut a, vec![egui::Event::PointerButton { pos: cible, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        images(&ctx, &mut a, vec![egui::Event::PointerButton { pos: cible, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        images(&ctx, &mut a, vec![]);
+        assert!(a.detail, "un clic sur l'œil ouvre l'aperçu");
+        assert_eq!(a.sel, 2);
+        // ← → : entrée précédente / suivante ; Échap ferme
+        let touche = |k| egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers: Default::default() };
+        images(&ctx, &mut a, vec![touche(egui::Key::ArrowLeft)]);
+        assert_eq!(a.sel, 1);
+        images(&ctx, &mut a, vec![touche(egui::Key::ArrowRight)]);
+        assert_eq!(a.sel, 2);
+        images(&ctx, &mut a, vec![touche(egui::Key::Escape)]);
+        assert!(!a.detail);
+    }
+
+    /// Image en grand : ajustée au départ, la molette zoome vers le pointeur, le double-clic revient.
+    #[test]
+    fn image_en_grand_zoom() {
+        let (ctx, mut a) = app("zoom");
+        let id = a.store.as_mut().unwrap().add(Entry { kind: Kind::Image, w: 40, h: 20, hash: 9, t: now(), ..Default::default() }).0;
+        let tex = ctx.load_texture("t", egui::ColorImage::filled([40, 20], Color32::RED), egui::TextureOptions::LINEAR);
+        a.preview = Some((id, tex));
+        a.preview_wanted = id;
+        a.detail = true;
+        for _ in 0..2 {
+            images(&ctx, &mut a, vec![]);
+        }
+        assert_eq!(a.vue.1, 1.0, "ajustée au départ");
+        let centre = pos2(490.0, 300.0);
+        images(&ctx, &mut a, vec![egui::Event::PointerMoved(centre)]);
+        for _ in 0..4 {
+            images(&ctx, &mut a, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 120.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]);
+        }
+        assert!(a.vue.1 > 1.5, "zoom {}", a.vue.1);
+        let click = |p: bool| egui::Event::PointerButton { pos: centre, button: egui::PointerButton::Primary, pressed: p, modifiers: Default::default() };
+        for _ in 0..2 {
+            images(&ctx, &mut a, vec![click(true)]);
+            images(&ctx, &mut a, vec![click(false)]);
+        }
+        assert_eq!(a.vue.1, 1.0, "double-clic : retour à l'ajustement");
+    }
 
     fn app(name: &str) -> (egui::Context, App) {
         let ctx = egui::Context::default();
