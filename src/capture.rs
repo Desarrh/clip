@@ -119,7 +119,7 @@ impl Drop for Surf {
 }
 
 /// Cache une fenêtre aux partages et enregistrements d'écran (elle reste visible à l'écran).
-/// Sans effet en mode test, sauf `MEMOIRE_CACHER=1` (vérifie que `PrintWindow` la voit encore).
+/// Sans effet en mode test, sauf `MEMOIRE_CACHER=1` (`PrintWindow` ne rend alors que du noir).
 pub fn cacher_aux_partages(hwnd: isize, oui: bool) {
     if socle::testmode::enabled() && std::env::var_os("MEMOIRE_CACHER").is_none() { return; }
     poser_affinite(hwnd, oui);

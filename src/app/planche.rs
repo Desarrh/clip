@@ -58,7 +58,7 @@ pub enum Tache {
     Exporter { board: u64, t: Tableau, copier: bool, fond: Color32 },
 }
 
-const COULEURS: [[u8; 4]; 8] = [[31, 29, 26, 255], [245, 245, 245, 255], [229, 59, 59, 255], [245, 158, 11, 255], [22, 163, 74, 255], [37, 99, 235, 255], [124, 58, 237, 255], [107, 114, 128, 255]];
+const COULEURS: [[u8; 4]; 8] = [tableau::ENCRES[0], tableau::ENCRES[1], [229, 59, 59, 255], [245, 158, 11, 255], [22, 163, 74, 255], [37, 99, 235, 255], [124, 58, 237, 255], [107, 114, 128, 255]];
 
 pub struct Planche {
     pub(super) mag: Magasin,
@@ -339,8 +339,7 @@ pub(super) fn rond(ui: &Ui, c: Pos2, id: &str, actif: bool, aide: &str, p: &Pale
 }
 
 /// Glyphes des outils (curseur, gomme, T) et du « rétablir », dessinés au pinceau.
-fn glyphe(ui: &Ui, c: Pos2, g: &str, col: Color32) {
-    let p = ui.painter();
+pub(super) fn glyphe(p: &egui::Painter, c: Pos2, g: &str, col: Color32) {
     let st = Stroke::new(1.7, col);
     let v = |x: f32, y: f32| c + vec2(x, y);
     match g {
@@ -402,12 +401,12 @@ impl App {
         let ondes: Vec<Pos2> = (0..120).map(|i| pos2(60.0 + i as f32 * 3.0, 330.0 + (i as f32 * 0.25).sin() * 26.0)).collect();
         let cercle: Vec<Pos2> = (0..=60).map(|i| pos2(560.0 + (i as f32 / 60.0 * std::f32::consts::TAU).cos() * 70.0, 120.0 + (i as f32 / 60.0 * std::f32::consts::TAU).sin() * 48.0)).collect();
         let fleche = [pos2(520.0, 260.0), pos2(600.0, 190.0), pos2(580.0, 200.0), pos2(600.0, 190.0), pos2(596.0, 214.0)];
-        for (pts, c, w) in [(ondes, bleu, 5.0), (cercle, rouge, 4.0), (fleche.to_vec(), vert, 5.0)] {
+        for (pts, c, w) in [(ondes, bleu, 5.0), (cercle, rouge, 4.0), (fleche.to_vec(), vert, 5.0), (vec![pos2(60.0, 84.0), pos2(150.0, 87.0), pos2(250.0, 83.0)], tableau::ENCRES[0], 4.0)] {
             if let Some(it) = pl.t.trait_de(&pts, c, w) {
                 pl.t.items.push(it);
             }
         }
-        for (x, y, texte, c, taille) in [(60.0, 40.0, "Launch plan", if self.opaque.dark { [245, 245, 245, 255] } else { [31, 29, 26, 255] }, 34.0), (60.0, 100.0, "1. Pick the theme\n2. Check the colors\n3. Ship on Friday", [37, 99, 235, 255], 20.0), (640.0, 110.0, "Remember this!", [229, 59, 59, 255], 22.0)] {
+        for (x, y, texte, c, taille) in [(60.0, 40.0, "Launch plan", tableau::ENCRES[0], 34.0), (60.0, 100.0, "1. Pick the theme\n2. Check the colors\n3. Ship on Friday", [37, 99, 235, 255], 20.0), (640.0, 110.0, "Remember this!", [229, 59, 59, 255], 22.0)] {
             let g = self.ctx.layer_painter(egui::LayerId::background()).layout(texte.replace("\\n", "\n"), egui::FontId::proportional(taille), Color32::BLACK, 1.0e6);
             let id = pl.t.id_suivant();
             pl.t.items.push(Item { id, x, y, w: g.size().x.ceil(), h: g.size().y.ceil(), c: Contenu::Texte { texte: texte.replace("\\n", "\n"), taille, couleur: c } });
@@ -662,7 +661,7 @@ impl App {
                 if g == "crayon" {
                     icone(ui, pos2(x, cy), 16.0, Icon::Edit, col);
                 } else {
-                    glyphe(ui, pos2(x, cy), g, col);
+                    glyphe(ui.painter(), pos2(x, cy), g, col);
                 }
                 x += 42.0;
             }
@@ -677,7 +676,7 @@ impl App {
             if rond(ui, pos2(x, cy), "refaire", false, tr!("Rétablir (Ctrl+Y)"), &p).clicked() {
                 rejouer = true;
             }
-            glyphe(ui, pos2(x, cy), "refaire", if pl.refaire.is_empty() { p.muted.gamma_multiply(0.5) } else { p.text });
+            glyphe(ui.painter(), pos2(x, cy), "refaire", if pl.refaire.is_empty() { p.muted.gamma_multiply(0.5) } else { p.text });
             if defaire {
                 pl.defaire();
             }
@@ -709,13 +708,15 @@ impl App {
             // ---- deuxième rangée : couleurs, taille, zoom
             let mut cx = s.left() + 31.0;
             let cy2 = y2 + 14.0;
-            for c in COULEURS {
-                let col = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+            // une seule encre neutre : l'autre se perdrait sur ce fond (et s'y dessine pareil)
+            for c in COULEURS.into_iter().filter(|c| *c != tableau::ENCRES[!p.dark as usize]) {
+                let col = tableau::encre(c, p.dark);
                 let r = Rect::from_center_size(pos2(cx, cy2), vec2(24.0, 24.0));
                 let resp = ui.interact(r, Id::unique(("planche-couleur", c[0], c[1], c[2])), Sense::click());
                 ui.painter().circle_filled(r.center(), 9.0, col);
                 ui.painter().circle_stroke(r.center(), 9.0, Stroke::new(1.0, p.border));
-                if pl.couleur == c {
+                // (celle de l'autre thème, encore choisie, compte comme la même)
+                if tableau::encre(pl.couleur, p.dark) == col {
                     ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(2.0, p.accent));
                 }
                 if resp.clicked() {
@@ -744,7 +745,7 @@ impl App {
                 ui.add(egui::Slider::new(&mut pl.taille, 1.0..=24.0).show_value(false)).on_hover_text(tr!("Taille du trait, de la gomme et du texte"));
             });
             let apercu = pos2(rs.right() + 22.0, cy2);
-            ui.painter().circle_filled(apercu, (pl.taille * pl.cam.z.clamp(0.3, 3.0)).clamp(1.0, 13.0) / 2.0 + 0.5, Color32::from_rgba_unmultiplied(pl.couleur[0], pl.couleur[1], pl.couleur[2], pl.couleur[3]));
+            ui.painter().circle_filled(apercu, (pl.taille * pl.cam.z.clamp(0.3, 3.0)).clamp(1.0, 13.0) / 2.0 + 0.5, tableau::encre(pl.couleur, p.dark));
             // zoom : un clic ajuste à tout le contenu
             let zt = format!("{} %", (pl.cam.z * 100.0).round());
             let rz = texte(ui, pos2(canvas.right() - 6.0, cy2), Align2::RIGHT_CENTER, &zt, f(12.5), p.muted).expand2(vec2(8.0, 6.0));
@@ -942,12 +943,12 @@ impl App {
             let pt = ui.painter().with_clip_rect(canvas.shrink(0.5));
             let saut = pl.edition.as_ref().filter(|e| !e.nouveau).map(|e| e.id);
             let manque = if p.dark { Color32::WHITE.gamma_multiply(0.08) } else { Color32::BLACK.gamma_multiply(0.07) };
-            tableau::peindre(&pt, &pl.cam, &pl.t, canvas, &|id| pl.tex.get(&id).map(|h| h.id()), manque, saut);
+            tableau::peindre(&pt, &pl.cam, &pl.t, canvas, &|id| pl.tex.get(&id).map(|h| h.id()), manque, p.dark, saut);
             if pl.t.items.is_empty() && pl.en_cours.is_empty() && pl.edition.is_none() {
                 texte(ui, canvas.center(), Align2::CENTER_CENTER, tr!("Collez avec Ctrl+V, dessinez, ou ajoutez un élément de l'historique"), f(15.0), p.muted);
             }
             if !pl.en_cours.is_empty() {
-                let col = Color32::from_rgba_unmultiplied(pl.couleur[0], pl.couleur[1], pl.couleur[2], pl.couleur[3]);
+                let col = tableau::encre(pl.couleur, p.dark);
                 let ep = (pl.taille * z).max(1.0);
                 let pts: Vec<Pos2> = pl.en_cours.iter().map(|q| pl.cam.ecran(*q)).collect();
                 if pts.len() >= 2 {
@@ -989,15 +990,14 @@ impl App {
                 let at = pl.cam.ecran(ed.pos);
                 let px = ed.taille * z;
                 let largeur = ed.largeur.map_or(300.0, |w| w * z + 12.0);
-                let col = Color32::from_rgba_unmultiplied(ed.couleur[0], ed.couleur[1], ed.couleur[2], ed.couleur[3]);
+                let col = tableau::encre(ed.couleur, p.dark);
                 egui::Area::new(Id::unique("planche-saisie")).order(egui::Order::Foreground).fixed_pos(at - vec2(4.0, 2.0)).show(ctx, |ui| {
                     egui::Frame::new().stroke(Stroke::new(1.0, p.accent)).corner_radius(4).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
                         let r = ui.add(egui::TextEdit::multiline(&mut ed.texte).frame(egui::Frame::NONE).desired_width(largeur).desired_rows(1).font(egui::FontId::proportional(px)).text_color(col).lock_focus(true));
                         if ed.focus {
                             r.request_focus();
-                            ed.focus = false;
-                        }
-                        if r.lost_focus() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            ed.focus = !r.has_focus() || ui.is_sizing_pass(); // zone neuve : d'abord dessinée à blanc
+                        } else if r.lost_focus() || ui.input(|i| i.key_pressed(Key::Escape)) {
                             valider = true;
                         }
                     });

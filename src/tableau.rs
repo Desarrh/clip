@@ -166,6 +166,18 @@ impl Tableau {
     }
 }
 
+/// Encres foncée et claire du tableau : chacune devient l'autre sur un fond où elle se perdrait
+/// (un tableau dessiné en thème clair reste lisible en thème sombre). Les autres couleurs ne changent pas.
+pub const ENCRES: [[u8; 4]; 2] = [[31, 29, 26, 255], [245, 245, 245, 255]];
+
+pub fn encre(c: [u8; 4], sombre: bool) -> Color32 {
+    couleur(if ENCRES.contains(&c) { ENCRES[sombre as usize] } else { c })
+}
+
+pub fn fond_sombre(fond: Color32) -> bool {
+    fond.r() as u32 * 3 + fond.g() as u32 * 6 + (fond.b() as u32) < 1280
+}
+
 fn couleur(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
@@ -193,7 +205,8 @@ impl Camera {
 
 /// Dessine les éléments visibles dans `vis` (écran). `texture` donne l'image d'un élément si elle
 /// est chargée ; `saut` : élément en cours d'édition, dessiné par l'interface.
-pub fn peindre(p: &egui::Painter, cam: &Camera, t: &Tableau, vis: Rect, texture: &dyn Fn(u64) -> Option<egui::TextureId>, vide: Color32, saut: Option<u64>) {
+pub fn peindre(p: &egui::Painter, cam: &Camera, t: &Tableau, vis: Rect, texture: &dyn Fn(u64) -> Option<egui::TextureId>, vide: Color32, sombre: bool, saut: Option<u64>) {
+    let couleur = |c: [u8; 4]| encre(c, sombre);
     for it in &t.items {
         if Some(it.id) == saut {
             continue;
@@ -273,7 +286,7 @@ pub fn exporter(t: &Tableau, images: &HashMap<u64, (Vec<u8>, u32, u32)>, fond: C
         let raw = egui::RawInput { screen_rect: Some(ecran), ..Default::default() };
         let sortie = ctx.run_ui(raw, |ui| {
             let p = ui.painter().clone();
-            peindre(&p, &cam, t, ecran, &|id| tex.get(&id).map(|h| h.id()), fond, None);
+            peindre(&p, &cam, t, ecran, &|id| tex.get(&id).map(|h| h.id()), fond, fond_sombre(fond), None);
         });
         let prims = ctx.tessellate(sortie.shapes, 1.0);
         px.fill([fond.r(), fond.g(), fond.b(), 255]);
@@ -457,6 +470,16 @@ mod tests {
     }
 
     #[test]
+    fn encres_lisibles() {
+        let [noir, blanc] = ENCRES;
+        assert_eq!(encre(noir, true), couleur(blanc), "trait noir sur tableau sombre");
+        assert_eq!(encre(blanc, false), couleur(noir), "trait blanc sur tableau clair");
+        assert_eq!(encre(noir, false), couleur(noir));
+        assert_eq!(encre([229, 59, 59, 255], true), couleur([229, 59, 59, 255]));
+        assert!(fond_sombre(Color32::from_rgb(0x1E, 0x19, 0x14)) && !fond_sombre(Color32::from_rgb(250, 246, 238)));
+    }
+
+    #[test]
     fn traits_touches_et_effaces() {
         let mut t = Tableau::nouveau("t".into());
         let it = t.trait_de(&[pos2(0.0, 0.0), pos2(100.0, 0.0)], [0, 0, 0, 255], 4.0).unwrap();
@@ -498,7 +521,7 @@ mod tests {
                 let raw = egui::RawInput { screen_rect: Some(ecran), ..Default::default() };
                 let sortie = ctx.run_ui(raw, |ui| {
                     let p = ui.painter().clone();
-                    peindre(&p, &cam, &t, ecran, &|_| None, Color32::GRAY, None);
+                    peindre(&p, &cam, &t, ecran, &|_| None, Color32::GRAY, false, None);
                 });
                 let prims = ctx.tessellate(sortie.shapes, 1.0);
                 px.fill([255; 4]);

@@ -88,7 +88,7 @@ fn icone_fichier(nom: &str) -> Icon {
     }
 }
 
-fn icone_genre(g: Genre) -> Icon {
+pub(super) fn icone_genre(g: Genre) -> Icon {
     match g {
         Genre::Lien => Icon::Link,
         Genre::Commande => Icon::Terminal,
@@ -259,8 +259,17 @@ impl App {
             self.ouvrir_snip(None);
         }
 
+        let fb_ = Rect::from_center_size(pos2(sb.center().x - 46.0, sb.center().y), vec2(38.0, 38.0));
+        let ouverte = self.file.is_some();
+        let rq = ui.interact(fb_, Id::unique("file"), Sense::click()).on_hover_text(tr!("File de collage (Ctrl+Q)"));
+        anim::fond(ui, fb_, &rq, ouverte, p.hover_bg, p.sel_bg, cr(19.0));
+        icone(ui, fb_.center(), 18.0, Icon::ListView, if rq.hovered() || ouverte { p.accent } else { p.muted });
+        if rq.clicked() {
+            self.basculer_file();
+        }
+
         // une nouvelle version existe : pastille à gauche des boutons, un clic l'installe
-        let zone = Rect::from_min_max(pos2(sb.left() - 220.0, sb.center().y - 11.0), pos2(sb.left() - 12.0, sb.center().y + 11.0));
+        let zone = Rect::from_min_max(pos2(fb_.left() - 220.0, sb.center().y - 11.0), pos2(fb_.left() - 12.0, sb.center().y + 11.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(zone).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| self.maj.pastille(ui, &p));
 
         // recherche (dans tout l'historique)
@@ -575,7 +584,14 @@ impl App {
         // en-tête
         let hy = r.top() + (20.0 * k + 8.0 * dd).round();
         icone(ui, pos2(r.left() + 22.0, hy), 15.0, icone_genre(g), p.accent);
-        texte(ui, pos2(r.left() + 38.0, hy), Align2::LEFT_CENTER, nom_carte(g, e), fb(12.0), t.libelle);
+        let nom = texte(ui, pos2(r.left() + 38.0, hy), Align2::LEFT_CENTER, nom_carte(g, e), fb(12.0), t.libelle);
+        // sa place dans la file de collage (l'heure lui laisse la place)
+        let rang = self.file.as_ref().and_then(|q| q.iter().position(|i| *i == e.id));
+        if let Some(n) = rang {
+            let c = pos2(nom.right() + 15.0, hy);
+            ui.painter().circle_filled(c, 9.0, p.accent);
+            texte(ui, c, Align2::CENTER_CENTER, &(n + 1).to_string(), fb(11.0), p.on_accent);
+        }
         if i < 9 {
             let b = Rect::from_center_size(pos2(r.right() - 22.0, hy), vec2(24.0, 18.0 * k));
             ui.painter().rect_filled(b, cr(5.0), t.pastille);
@@ -583,7 +599,9 @@ impl App {
         }
         let qx = self.rect_oeil(r, i).left() - 8.0;
         let auj = chrono::Local::now().date_naive();
-        let quand = if d == auj {
+        let quand = if rang.is_some() {
+            String::new()
+        } else if d == auj {
             tr!("il y a {t}", t = socle::ui::ago((now() - e.t) as f32))
         } else {
             chrono::DateTime::from_timestamp(e.t, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
@@ -720,6 +738,9 @@ impl App {
             }
             x = m.left() - 20.0;
         }
+        if self.file.is_some() {
+            x = self.pied_file(ui, y, x) - 20.0;
+        }
         if self.toasts.current().is_some() {
             let zone = Rect::from_min_max(pos2(lx, y - 12.0), pos2(x, y + 12.0));
             if image {
@@ -729,6 +750,27 @@ impl App {
         }
     }
 
+
+    /// File de collage : combien, quelle touche colle la suivante, et de quoi l'arrêter. Rend son bord gauche.
+    fn pied_file(&mut self, ui: &mut Ui, y: f32, droite: f32) -> f32 {
+        let p = self.pal;
+        let Some(n) = self.file.as_ref().map(|q| q.len()) else { return droite };
+        let t = if n == 0 { tr!("File ouverte : copiez, tout s'y range dans l'ordre").to_string() } else { tr!("File : {n} à coller avec {k}", n = n, k = socle::i18n::keys(&self.s.raccourci_file)) };
+        let g = ui.painter().layout_no_wrap(t, fb(12.0), p.text);
+        let r = Rect::from_min_max(pos2(droite - g.size().x - 52.0, y - 13.0), pos2(droite, y + 13.0));
+        if self.hab.avec_image() {
+            self.hab.marquer(ui.ctx(), r, 13.0);
+        }
+        ui.painter().rect(r, cr(13.0), p.sel_bg, Stroke::new(1.0, p.accent), StrokeKind::Inside);
+        ui.painter().galley(pos2(r.left() + 14.0, y - g.size().y / 2.0), g, p.text);
+        let c = Rect::from_center_size(pos2(r.right() - 16.0, y), vec2(20.0, 20.0));
+        let rc = ui.interact(c, Id::unique("file-arreter"), Sense::click()).on_hover_text(tr!("Arrêter la file"));
+        icone(ui, c.center(), 10.0, Icon::Close, if rc.hovered() { p.accent } else { p.muted });
+        if rc.clicked() {
+            self.basculer_file();
+        }
+        r.left()
+    }
 
     pub(super) fn keys(&mut self, ctx: &egui::Context) {
         let n = self.results.len();
@@ -827,6 +869,12 @@ impl App {
         }
         if del {
             self.run_command("supprimer");
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q)) {
+            self.run_command("file");
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)) {
+            self.run_command("epingler_ecran");
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
             self.run_command("epingler");
@@ -965,6 +1013,9 @@ impl App {
             }
             if bouton(ui, &p, Icon::Pin, if e.pinned { tr!("Désépingler") } else { tr!("Épingler") }, false, e.pinned).clicked() {
                 cmd = Some("epingler");
+            }
+            if bouton(ui, &p, Icon::Mini, tr!("Épingler à l'écran (Ctrl+Maj+P)"), false, false).clicked() {
+                cmd = Some("epingler_ecran");
             }
             if e.secret && bouton(ui, &p, Icon::Eye, if self.revealed.contains(&e.id) { tr!("Masquer") } else { tr!("Révéler") }, false, false).clicked() {
                 cmd = Some("reveler");
@@ -1146,6 +1197,11 @@ impl App {
         }
     }
 
+    pub fn config_veille(&self) -> crate::watch::Config {
+        let s = &self.s;
+        crate::watch::Config { history: s.raccourci_historique.clone(), fallback: s.raccourci_secours.clone(), capture: s.raccourci_capture.clone(), rapide: s.raccourci_rapide.clone(), file: s.raccourci_file.clone(), passthrough: s.laisser_raccourci.clone() }
+    }
+
     /// Raccourcis globaux : historique, secours (si l'historique est pris), capture.
     fn raccourcis(&mut self, ui: &mut Ui, p: &Palette) {
         use socle::ui::raccourcis::{Entree, Raccourci, editeur};
@@ -1157,16 +1213,20 @@ impl App {
             entree("historique", tr!("Historique"), &d.raccourci_historique, &self.s.raccourci_historique),
             entree("secours", tr!("Secours de l'historique"), &d.raccourci_secours, &self.s.raccourci_secours),
             entree("capture", tr!("Capture"), &d.raccourci_capture, &self.s.raccourci_capture),
+            entree("rapide", tr!("Fenêtre rapide"), &d.raccourci_rapide, &self.s.raccourci_rapide),
+            entree("file", tr!("Coller la suite de la file"), &d.raccourci_file, &self.s.raccourci_file),
         ];
         if let Some(i) = editeur(ui, p, id_raccourcis(), "Clip", &mut liste) {
             let v = liste[i].raccourci.map(|r| r.texte()).unwrap_or_default();
             match i {
                 0 => self.s.raccourci_historique = v,
                 1 => self.s.raccourci_secours = v,
-                _ => self.s.raccourci_capture = v,
+                2 => self.s.raccourci_capture = v,
+                3 => self.s.raccourci_rapide = v,
+                _ => self.s.raccourci_file = v,
             }
             self.saver.touch();
-            crate::watch::reconfigurer(self.s.raccourci_historique.clone(), self.s.raccourci_secours.clone(), self.s.raccourci_capture.clone());
+            crate::watch::reconfigurer(self.config_veille());
         }
     }
 }

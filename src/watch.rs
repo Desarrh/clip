@@ -21,6 +21,16 @@ pub enum Event {
     Copied(clip::Copied),
     ShowHistory,
     Capture,
+    /// fenêtre rapide : l'ouvrir (ou la fermer), une touche pour elle, un clic ou une appli ailleurs
+    Rapide,
+    Frappe(crate::clavier::Frappe),
+    RapideFermer,
+    /// touches déjà prises par une autre appli : la fenêtre rapide doit prendre le focus
+    RapideFocus,
+    /// coller l'élément suivant de la file
+    CollerSuivant,
+    /// « File de collage » dans le menu de l'icône
+    File,
     Quit,
     TogglePause,
     /// « Cacher aux partages d'écran » dans le menu de l'icône (visible même à travers un partage)
@@ -35,6 +45,8 @@ pub struct Config {
     pub history: String,
     pub fallback: String,
     pub capture: String,
+    pub rapide: String,
+    pub file: String,
     /// exe pour lesquels Alt+V (le raccourci d'historique) est laissé à l'app
     pub passthrough: Vec<String>,
 }
@@ -56,6 +68,18 @@ const WM_RACCOURCIS: u32 = WM_APP + 4;
 static SUSPENDU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const HK_HISTORY: i32 = 1;
 const HK_CAPTURE: i32 = 2;
+const HK_RAPIDE: i32 = 3;
+const HK_FILE: i32 = 4;
+/// wParam = 1 : la fenêtre rapide vient de s'ouvrir, réserver la frappe ; 0 : la rendre
+const WM_RAPIDE: u32 = WM_APP + 5;
+/// bulle de l'icône : le texte attend dans `BULLE`
+const WM_BULLE: u32 = WM_APP + 6;
+const TIMER_CLIC: usize = 8;
+const TIMER_RENDRE: usize = 9;
+static BULLE: Mutex<Option<String>> = Mutex::new(None);
+/// fenêtre rapide ouverte (0 : fermée)
+static RAPIDE: AtomicIsize = AtomicIsize::new(0);
+static FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const TIMER_CLEAR: usize = 7;
 static CLEAR_SEQ: AtomicIsize = AtomicIsize::new(0);
 /// version à installer (`v0.12.0`), pour l'entrée « Mettre à jour » du menu de l'icône
@@ -129,6 +153,12 @@ fn apply_hotkeys(hwnd: HWND, warn: bool) {
         }
     }
     if warn {
+        for (id, s, actif) in [(HK_RAPIDE, &c.rapide, true), (HK_FILE, &c.file, FILE.load(Ordering::Relaxed))] {
+            unsafe { UnregisterHotKey(hwnd, id) };
+            if actif && !s.is_empty() && !register(hwnd, id, s) {
+                send(Event::Warn(tr!("{a} est déjà pris : choisissez un autre raccourci dans les réglages", a = socle::i18n::keys(s))));
+            }
+        }
         unsafe { UnregisterHotKey(hwnd, HK_CAPTURE) };
         if !register(hwnd, HK_CAPTURE, &c.capture) {
             send(Event::Warn(tr!("{a} est déjà pris : capture par l'icône de la zone de notification", a = socle::i18n::keys(&c.capture))));
@@ -139,6 +169,10 @@ fn apply_hotkeys(hwnd: HWND, warn: bool) {
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, fg: HWND, _: i32, _: i32, _: u32, _: u32) {
     crate::coller::noter(fg);
     let h = HWND_WATCH.load(Ordering::Relaxed) as HWND;
+    let r = RAPIDE.load(Ordering::Relaxed);
+    if r != 0 && fg as isize != r {
+        send(Event::RapideFermer);
+    }
     let has_pass = CONFIG.lock().ok().is_some_and(|c| c.as_ref().is_some_and(|c| !c.passthrough.is_empty()));
     if has_pass {
         apply_hotkeys(h, false);
@@ -172,6 +206,7 @@ fn menu(hwnd: HWND) {
         let (hist, cap) = CONFIG.lock().ok().and_then(|c| c.as_ref().map(|c| (c.history.clone(), c.capture.clone()))).unwrap_or_default();
         AppendMenuW(m, MF_STRING, 1, wide(&format!("{}\t{}", tr!("Historique"), socle::i18n::keys(&hist))).as_ptr());
         AppendMenuW(m, MF_STRING, 2, wide(&format!("{}\t{}", tr!("Capture"), socle::i18n::keys(&cap))).as_ptr());
+        AppendMenuW(m, if FILE.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING }, 7, wide(tr!("File de collage")).as_ptr());
         AppendMenuW(m, MF_STRING, 3, wide(tr!("Mettre en pause / reprendre")).as_ptr());
         AppendMenuW(m, if CACHE.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING }, 6, wide(tr!("Cacher Clip aux partages d'écran")).as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
@@ -191,6 +226,7 @@ fn menu(hwnd: HWND) {
             4 => send(Event::Quit),
             5 => send(Event::Update),
             6 => send(Event::ToggleCache),
+            7 => send(Event::File),
             _ => {}
         }
     }
@@ -213,6 +249,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp as i32 {
                 HK_HISTORY => send(Event::ShowHistory),
                 HK_CAPTURE => send(Event::Capture),
+                HK_RAPIDE => send(Event::Rapide),
+                HK_FILE => send(Event::CollerSuivant),
+                id if id >= crate::clavier::BASE => {
+                    if let Some(f) = crate::clavier::traduire(id) {
+                        send(Event::Frappe(f));
+                    }
+                }
                 _ => {}
             }
             0
@@ -235,6 +278,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             clip::clear_if(hwnd, CLEAR_SEQ.load(Ordering::Relaxed) as u32);
             0
         }
+        WM_RAPIDE => {
+            unsafe {
+                KillTimer(hwnd, TIMER_CLIC);
+                KillTimer(hwnd, TIMER_RENDRE);
+            }
+            if wp == 0 {
+                rendre_frappe(hwnd);
+            } else if crate::clavier::reserver(hwnd) {
+                clic_ailleurs(); // oublie les clics d'avant l'ouverture
+                unsafe { SetTimer(hwnd, TIMER_CLIC, 30, None) };
+            } else {
+                send(Event::RapideFocus);
+            }
+            0
+        }
+        // un clic dans l'appli en cours ne change pas la fenêtre au premier plan : sans cette
+        // vérification, la frappe continuerait d'aller à la fenêtre rapide
+        WM_TIMER if wp == TIMER_CLIC => {
+            if clic_ailleurs() {
+                send(Event::RapideFermer);
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_RENDRE => {
+            unsafe { KillTimer(hwnd, TIMER_RENDRE) };
+            rendre_frappe(hwnd);
+            0
+        }
+        WM_BULLE => {
+            if let Some(m) = BULLE.lock().ok().and_then(|mut b| b.take()) {
+                unsafe {
+                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                    (nid.cbSize, nid.hWnd, nid.uID, nid.uFlags) = (size_of::<NOTIFYICONDATAW>() as u32, hwnd, 1, NIF_INFO);
+                    let t = wide(&m);
+                    let n = t.len().min(nid.szInfo.len() - 1);
+                    nid.szInfo[..n].copy_from_slice(&t[..n]);
+                    nid.szInfoTitle[..5].copy_from_slice(&wide("Clip"));
+                    nid.dwInfoFlags = NIIF_NONE | NIIF_NOSOUND;
+                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
+            0
+        }
         WM_LANG => {
             tray(hwnd, NIM_MODIFY);
             0
@@ -244,6 +330,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe {
                 UnregisterHotKey(hwnd, HK_HISTORY);
                 UnregisterHotKey(hwnd, HK_CAPTURE);
+                UnregisterHotKey(hwnd, HK_RAPIDE);
+                UnregisterHotKey(hwnd, HK_FILE);
             }
             HISTORY_ON.store(0, Ordering::Relaxed);
             apply_hotkeys(hwnd, true);
@@ -260,6 +348,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
     }
+}
+
+/// Rend la frappe aux applis, mais pas tant qu'Entrée ou Échap est tenue : sa répétition arriverait
+/// dans l'appli (un message envoyé, une boîte fermée).
+fn rendre_frappe(hwnd: HWND) {
+    if crate::coller::touches_enfoncees() {
+        unsafe { SetTimer(hwnd, TIMER_RENDRE, 10, None) };
+    } else {
+        crate::clavier::rendre(hwnd);
+    }
+}
+
+/// Un bouton de la souris a-t-il été pressé hors de la fenêtre rapide depuis la dernière visite ?
+fn clic_ailleurs() -> bool {
+    let presse = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().fold(false, |a, b| a | (unsafe { GetAsyncKeyState(b as i32) } != 0));
+    let mut p = POINT { x: 0, y: 0 };
+    presse && unsafe { GetCursorPos(&mut p) != 0 && GetAncestor(WindowFromPoint(p), GA_ROOT) as isize != RAPIDE.load(Ordering::Relaxed) }
+}
+
+/// Fenêtre rapide ouverte (son handle) ou fermée (0) : la frappe lui est réservée ou est rendue.
+pub fn rapide(hwnd: isize) {
+    if RAPIDE.swap(hwnd, Ordering::Relaxed) != hwnd {
+        post(WM_RAPIDE, (hwnd != 0) as usize);
+    }
+}
+
+/// La file de collage s'ouvre ou se ferme : son raccourci est pris ou rendu.
+pub fn file_ouverte(oui: bool) {
+    FILE.store(oui, Ordering::Relaxed);
+    post(WM_RACCOURCIS, SUSPENDU.load(Ordering::Relaxed) as usize);
+}
+
+/// Message près de l'horloge, quand aucune fenêtre de Clip n'est là pour le dire.
+pub fn bulle(m: String) {
+    *BULLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+    post(WM_BULLE, 0);
 }
 
 /// Démarre le thread de veille. `sink` reçoit les événements (depuis ce thread).
@@ -299,12 +423,8 @@ pub fn start(cfg: Config, sink: Sink) {
 }
 
 /// Nouveaux raccourcis (réglages) : repris tout de suite.
-pub fn reconfigurer(history: String, fallback: String, capture: String) {
-    if let Ok(mut c) = CONFIG.lock()
-        && let Some(c) = c.as_mut()
-    {
-        (c.history, c.fallback, c.capture) = (history, fallback, capture);
-    }
+pub fn reconfigurer(cfg: Config) {
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg);
     post(WM_RACCOURCIS, SUSPENDU.load(Ordering::Relaxed) as usize);
 }
 

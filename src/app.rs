@@ -1,21 +1,22 @@
 //! Interface : fenêtre d'historique (fil du jour en cartes, recherche floue, aperçu en grand,
 //! épingles) et éditeur de capture. Le dessin du fil est dans `app/fil.rs`.
 
+mod editeur;
 mod fil;
 mod planche;
+pub mod rapide;
 mod snip;
 
-use crate::annotate::{self, Mark, Tool};
 use crate::capture::Shot;
 use crate::cartes::{self, Genre};
 use chrono::NaiveDate;
 use crate::clip::{self, Data};
 use crate::store::{self, Entry, Kind, Store};
 use crate::{secrets, transform};
-use egui::{Color32, Key, Modifiers, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use egui::{Color32, Key, Modifiers, Rect, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
-use socle::icons::{self, Icon, Look};
-use socle::theme::{self, Habillage, ModeTheme, Palette, taille};
+use socle::icons::Icon;
+use socle::theme::{self, Habillage, ModeTheme, Palette};
 use socle::tr;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -27,6 +28,10 @@ pub struct Settings {
     pub raccourci_historique: String,
     pub raccourci_secours: String,
     pub raccourci_capture: String,
+    /// fenêtre rapide, ouverte sans prendre le focus
+    pub raccourci_rapide: String,
+    /// colle l'élément suivant ; réservé seulement pendant qu'une file de collage est ouverte
+    pub raccourci_file: String,
     /// exe (« code.exe ») au premier plan desquels le raccourci d'historique est laissé à l'app
     pub laisser_raccourci: Vec<String>,
     /// exe dont les copies ne sont jamais gardées
@@ -64,6 +69,8 @@ impl Default for Settings {
             raccourci_historique: "Alt+V".into(),
             raccourci_secours: "Ctrl+Maj+V".into(),
             raccourci_capture: "Ctrl+Maj+S".into(),
+            raccourci_rapide: "Alt+Maj+V".into(),
+            raccourci_file: "Ctrl+Alt+V".into(),
             laisser_raccourci: Vec::new(),
             apps_exclues: Vec::new(),
             jours_texte: 183,
@@ -114,21 +121,16 @@ pub struct Out {
     pub capture: bool,
     /// le presse-papiers est prêt : coller dans la fenêtre d'avant
     pub coller: bool,
+    /// images à épingler à l'écran
+    pub epingler: Vec<image::RgbaImage>,
+    pub fermer_vignettes: bool,
+    /// le réglage « cacher aux partages » a changé : les vignettes le suivent
+    pub partages: bool,
     pub resize: Option<Vec2>,
     /// glisser-déposer à lancer : texte et/ou fichiers
     pub drag: Option<(Option<String>, Vec<PathBuf>)>,
     /// fenêtre toujours au premier plan (et plus fermée quand elle perd le focus)
     pub topmost: Option<bool>,
-}
-
-struct Editor {
-    base: Vec<u8>,
-    w: u32,
-    h: u32,
-    marks: Vec<Mark>,
-    tool: Tool,
-    drag: Option<(f32, f32)>,
-    tex: egui::TextureHandle,
 }
 
 /// Nom de l'appli pour cette session (réglages `%APPDATA%\<nom>`, données `%LOCALAPPDATA%\<nom>`,
@@ -249,7 +251,11 @@ pub struct App {
     thumb_tx: std::sync::mpsc::Sender<u64>,
     /// lignes dessinées à la dernière image (tests)
     pub rows: Vec<Rect>,
-    editor: Option<Editor>,
+    editor: Option<editeur::Editor>,
+    /// fenêtre rapide ouverte
+    pub rapide: Option<rapide::Rapide>,
+    /// file de collage : éléments à coller, dans l'ordre (`None` : pas de file)
+    file: Option<std::collections::VecDeque<u64>>,
     pub hwnd: isize,
     wake: Wake,
     ocr_tx: std::sync::mpsc::Sender<(u64, Option<(Vec<u8>, u32, u32)>)>,
@@ -344,6 +350,8 @@ impl App {
             thumb_tx: spawn_thumbs(&dir2, wake.clone()),
             rows: Vec::new(),
             editor: None,
+            rapide: None,
+            file: None,
             hwnd: 0,
             wake,
             ocr_tx,
@@ -508,6 +516,10 @@ impl App {
         if new && !secret {
             store::count(&self.dir, false);
         }
+        // une copie secrète n'entre jamais dans la file : elle serait collée sans qu'on l'ait révélée
+        if let (false, Some(q)) = (secret, self.file.as_mut()) {
+            q.push_back(id);
+        }
         if secret && self.s.effacer_secrets_30s {
             crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
         }
@@ -551,14 +563,6 @@ impl App {
         }
     }
 
-    fn open_editor(&mut self, shot: Shot) {
-        let img = egui::ColorImage::from_rgba_unmultiplied([shot.w as usize, shot.h as usize], &shot.rgba);
-        let tex = self.ctx.load_texture("capture", img, egui::TextureOptions::LINEAR);
-        // fenêtre à la taille de l'image (bornée par la boucle principale à l'écran)
-        self.out.resize = Some(vec2(shot.w as f32, shot.h as f32));
-        self.editor = Some(Editor { base: shot.rgba, w: shot.w, h: shot.h, marks: Vec::new(), tool: Tool::Arrow, drag: None, tex });
-    }
-
     // ---------- index et résultats ----------
 
     pub fn search_text(e: &Entry) -> String {
@@ -571,13 +575,9 @@ impl App {
         }
     }
 
-    fn refresh(&mut self) {
+    /// Index de la recherche à jour (fenêtre principale et fenêtre rapide).
+    fn indexer(&mut self) {
         let Some(st) = &self.store else { return };
-        let auj = chrono::Local::now().date_naive();
-        if self.jours_cle != (st.generation, auj) {
-            self.jours = cartes::jours(&st.entries);
-            self.jours_cle = (st.generation, auj);
-        }
         if self.index_gen != st.generation {
             self.index_gen = st.generation;
             let mut idx = socle::fuzzy::Index::new();
@@ -589,6 +589,16 @@ impl App {
                 self.index_ids.push(e.id);
             }
             self.index = idx;
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.indexer();
+        let Some(st) = &self.store else { return };
+        let auj = chrono::Local::now().date_naive();
+        if self.jours_cle != (st.generation, auj) {
+            self.jours = cartes::jours(&st.entries);
+            self.jours_cle = (st.generation, auj);
         }
         let jour = self.jour_vu.unwrap_or(auj);
         let key = (self.query.clone(), self.filter, st.generation, jour, auj);
@@ -731,6 +741,64 @@ impl App {
         }
     }
 
+    /// Ouvre une file de collage (avec la sélection s'il y en a une), ou la ferme.
+    pub fn basculer_file(&mut self) {
+        let q: std::collections::VecDeque<u64> = self.multi.drain(..).collect();
+        self.file = match self.file.take() {
+            Some(mut v) if !q.is_empty() => {
+                v.extend(q);
+                Some(v)
+            }
+            Some(_) => None,
+            None => Some(q),
+        };
+        if let (Some(v), Some(st)) = (self.file.as_mut(), self.store.as_ref()) {
+            v.retain(|i| self.revealed.contains(i) || st.get(*i).is_some_and(|e| !e.secret));
+        }
+        crate::watch::file_ouverte(self.file.is_some());
+    }
+
+    /// Met l'élément suivant de la file dans le presse-papiers ; la file se ferme avec le dernier.
+    pub fn file_suivante(&mut self) -> Result<bool, String> {
+        while let Some(id) = self.file.as_mut().and_then(|q| q.pop_front()) {
+            let secret = self.store.as_ref().and_then(|s| s.get(id)).is_some_and(|e| e.secret && !self.revealed.contains(&id));
+            let ok = if secret { Ok(false) } else { self.ecrire_entree(id, None) };
+            if self.file.as_ref().is_some_and(|q| q.is_empty()) {
+                self.basculer_file();
+            }
+            match ok {
+                Ok(false) => {} // supprimée de l'historique entre-temps : la suivante
+                r => return r,
+            }
+        }
+        Ok(false)
+    }
+
+    /// Épingle une entrée à l'écran : l'image, ou le texte dessiné en image. Jamais un secret masqué.
+    fn epingler_ecran(&mut self, id: u64) {
+        let Some(st) = self.store.as_ref() else { return };
+        let Some(e) = st.get(id) else { return };
+        if e.secret && !self.revealed.contains(&id) {
+            return self.toast(tr!("Secret masqué : révélez-le d'abord (Ctrl+R)"), true);
+        }
+        match e.kind {
+            Kind::Image => match st.load_image(id) {
+                Ok((px, w, h)) => self.out.epingler.extend(image::RgbaImage::from_raw(w, h, px)),
+                Err(m) => self.toast(m, true),
+            },
+            _ => {
+                let img = crate::epingle::image_de_texte(&e.text, self.opaque.surface, self.opaque.text, self.ctx.pixels_per_point());
+                self.out.epingler.push(img);
+            }
+        }
+    }
+
+    /// Liseré des vignettes.
+    pub fn bord_vignette(&self) -> [u8; 3] {
+        let c = self.opaque.border;
+        [c.r(), c.g(), c.b()]
+    }
+
     /// Pose ou retire la protection contre les partages d'écran selon le réglage.
     pub fn cacher_partages(&self) {
         crate::watch::CACHE.store(self.s.cacher_partages, std::sync::atomic::Ordering::Relaxed);
@@ -740,6 +808,7 @@ impl App {
     pub fn basculer_partages(&mut self) {
         self.s.cacher_partages = !self.s.cacher_partages;
         self.cacher_partages();
+        self.out.partages = true;
         self.saver.touch();
         // depuis le menu de l'icône, fenêtre cachée : aucune image ne viendrait l'enregistrer
         let _ = self.saver.flush(nom_reglages(), &self.s);
@@ -854,6 +923,9 @@ impl App {
             Command::new("reveler", tr!("Révéler le secret")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.secret)),
             Command::new("ocr", tr!("Copier le texte de l'image")).group(tr!("Entrée")).keys("Ctrl+Maj+C").icon(Icon::TextFile).enabled(e.is_some_and(|e| e.kind == Kind::Image && !e.text.trim().is_empty())),
             Command::new("explorer", tr!("Afficher dans l'explorateur")).group(tr!("Entrée")).keys("Ctrl+E").icon(Icon::Folder).enabled(e.is_some_and(|e| Self::file_of(e).is_some())),
+            Command::new("file", if self.file.is_some() { tr!("Arrêter la file de collage") } else { tr!("File de collage : copier plusieurs choses, les coller une à une") }).group("Clip").keys("Ctrl+Q").icon(Icon::ListView),
+            Command::new("epingler_ecran", tr!("Épingler à l'écran")).group(tr!("Entrée")).keys("Ctrl+Maj+P").icon(Icon::Mini).enabled(e.is_some()),
+            Command::new("fermer_vignettes", tr!("Fermer les vignettes épinglées à l'écran")).group("Clip").icon(Icon::Mini),
             Command::new("snippets", tr!("Snippets")).group("Clip").keys("Ctrl+J").icon(Icon::Star),
             Command::new("snippet_depuis", tr!("Enregistrer comme snippet")).group(tr!("Entrée")).icon(Icon::Star).enabled(e.is_some_and(|e| e.kind == Kind::Text && !e.secret)),
             Command::new("qr", tr!("Lire le QR code de l'image")).group(tr!("Entrée")).icon(Icon::Search).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
@@ -896,6 +968,13 @@ impl App {
         match id {
             "agrandir" => self.detail = sel.is_some() && !self.detail,
             "tableaux" => self.ouvrir_planche(),
+            "file" => self.basculer_file(),
+            "epingler_ecran" => {
+                if let Some(i) = sel {
+                    self.epingler_ecran(i)
+                }
+            }
+            "fermer_vignettes" => self.out.fermer_vignettes = true,
             "snippets" => self.ouvrir_snip(None),
             "snippet_depuis" => {
                 if let Some(t) = self.selected().filter(|e| e.kind == Kind::Text && !e.secret).map(|e| e.text.clone()) {
@@ -1029,6 +1108,18 @@ impl App {
             self.scene = true;
             match std::env::var("MEMOIRE_SCENE").unwrap_or_default().as_str() {
                 "detail" => self.detail = true,
+                "file" => {
+                    self.refresh();
+                    self.multi = self.results.iter().copied().take(3).collect();
+                    self.basculer_file();
+                }
+                "editeur" => self.scene_editeur(),
+                "vignettes" => {
+                    self.refresh();
+                    let st = self.store.as_ref();
+                    let v: Vec<u64> = self.results.iter().copied().filter(|i| st.and_then(|s| s.get(*i)).is_some_and(|e| e.kind == Kind::Image || e.pinned)).take(2).collect();
+                    v.into_iter().for_each(|i| self.epingler_ecran(i));
+                }
                 "tableau" => self.scene_tableau(),
                 "snippets" => {
                     for t in ["Hello {champ:Name=friend},\nsee you on {date+7j:%A %d %B} at {heure}.\nBest regards", "{date:%d/%m/%Y}", "Meeting notes {demain}\n- {presse-papiers}\n- {curseur}"] {
@@ -1142,137 +1233,6 @@ impl App {
             ui.set_width((r.width() - 24.0).max(100.0));
             self.maj.bandeau(ui, &p);
         });
-    }
-
-    fn draw_editor(&mut self, root: &mut egui::Ui) {
-        let ctx = &root.ctx().clone();
-        let pal = self.pal.clone();
-        let (mut copy, mut save, mut close, mut undo) = ctx.input_mut(|i| {
-            // egui-winit transforme Ctrl+C en Event::Copy : la touche C n'arrive jamais
-            (i.consume_key(Modifiers::NONE, Key::Enter) || i.events.contains(&egui::Event::Copy), i.consume_key(Modifiers::COMMAND, Key::S), i.consume_key(Modifiers::NONE, Key::Escape), i.consume_key(Modifiers::COMMAND, Key::Z))
-        });
-        let Some(ed) = self.editor.as_mut() else { return };
-        ctx.input(|i| {
-            if i.key_pressed(Key::A) {
-                ed.tool = Tool::Arrow
-            }
-            if i.key_pressed(Key::R) {
-                ed.tool = Tool::Rect
-            }
-            if i.key_pressed(Key::B) {
-                ed.tool = Tool::Blur
-            }
-        });
-        let mut changed = false;
-        let mut qr = false;
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg).inner_margin(8)).show(root, |ui| {
-            ui.horizontal(|ui| {
-                for (t, ic, tip) in [(Tool::Arrow, Icon::ArrowRight, tr!("Flèche (A)")), (Tool::Rect, Icon::Crop, tr!("Cadre (R)")), (Tool::Blur, Icon::Filter, tr!("Flou (B)"))] {
-                    let look = if ed.tool == t { Look::active(&pal) } else { Look::tool(&pal) };
-                    if icons::button(ui, ic, 32.0, look, tip).clicked() {
-                        ed.tool = t;
-                    }
-                }
-                ui.add_space(8.0);
-                undo |= icons::button(ui, Icon::Undo, 32.0, Look::tool(&pal), tr!("Annuler (Ctrl+Z)")).clicked();
-                qr |= icons::button(ui, Icon::Search, 32.0, Look::tool(&pal), tr!("Lire le QR code")).clicked();
-                ui.add_space(8.0);
-                copy |= icons::button(ui, Icon::Copy, 32.0, Look::tool(&pal), tr!("Copier (Entrée)")).clicked();
-                save |= icons::button(ui, Icon::Save, 32.0, Look::tool(&pal), tr!("Enregistrer en PNG et copier (Ctrl+S)")).clicked();
-                close |= icons::button(ui, Icon::Close, 32.0, Look::tool(&pal), tr!("Fermer sans garder (Échap)")).clicked();
-                ui.label(egui::RichText::new(format!("{} × {}", ed.w, ed.h)).size(taille::META).color(pal.muted));
-            });
-            ui.add_space(6.0);
-            let avail = ui.available_size();
-            let (iw, ih) = (ed.w as f32, ed.h as f32);
-            let k = (avail.x / iw).min(avail.y / ih).min(1.0 / ui.ctx().pixels_per_point());
-            let (rect, r) = ui.allocate_exact_size(vec2(iw * k, ih * k), Sense::drag());
-            ui.painter().image(ed.tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            let to_img = |p: egui::Pos2| (((p.x - rect.left()) / k).clamp(0.0, iw), ((p.y - rect.top()) / k).clamp(0.0, ih));
-            if r.drag_started() {
-                ed.drag = r.interact_pointer_pos().map(to_img);
-            }
-            if let (Some(a), Some(p)) = (ed.drag, ui.ctx().pointer_latest_pos()) {
-                let b = to_img(p);
-                let sp = |q: (f32, f32)| pos2(rect.left() + q.0 * k, rect.top() + q.1 * k);
-                let st = Stroke::new(3.0, Color32::from_rgb(229, 59, 59));
-                match ed.tool {
-                    Tool::Arrow => {
-                        ui.painter().arrow(sp(a), sp(b) - sp(a), st);
-                    }
-                    Tool::Rect => {
-                        ui.painter().rect_stroke(Rect::from_two_pos(sp(a), sp(b)), 0, st, egui::StrokeKind::Middle);
-                    }
-                    Tool::Blur => {
-                        ui.painter().rect_filled(Rect::from_two_pos(sp(a), sp(b)), 0, Color32::from_gray(128).gamma_multiply(0.6));
-                    }
-                }
-                if r.drag_stopped() {
-                    if (a.0 - b.0).abs() + (a.1 - b.1).abs() > 3.0 {
-                        ed.marks.push(Mark { tool: ed.tool, a, b });
-                        changed = true;
-                    }
-                    ed.drag = None;
-                }
-            }
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        });
-        if undo && ed.marks.pop().is_some() {
-            changed = true;
-        }
-        if changed {
-            let img = annotate::render(&ed.base, ed.w, ed.h, &ed.marks);
-            // une texture neuve : modifier l'ancienne sur place laisserait le rendu à l'image d'avant
-            ed.tex = ctx.load_texture("capture", egui::ColorImage::from_rgba_unmultiplied([ed.w as usize, ed.h as usize], &img), egui::TextureOptions::LINEAR);
-        }
-        if qr {
-            if let Some(ed) = self.editor.as_ref() {
-                let (b, w, h) = (ed.base.clone(), ed.w, ed.h);
-                self.lire_qr_pixels(b, w, h);
-            }
-        }
-        if close {
-            self.editor = None;
-            self.out.hide = true;
-        } else if copy || save {
-            self.finish_capture(save);
-        }
-    }
-
-    /// Copie l'image annotée, la garde dans l'historique (OCR en fond) et l'enregistre si demandé.
-    fn finish_capture(&mut self, save: bool) {
-        let Some(ed) = self.editor.take() else { return };
-        let img = annotate::render(&ed.base, ed.w, ed.h, &ed.marks);
-        let data = Data::Image { rgba: img, w: ed.w, h: ed.h };
-        if let Err(m) = clip::write(self.hwnd as _, &data, false) {
-            self.toast(m, true);
-        }
-        let Data::Image { rgba, w, h } = data else { return };
-        let mut saved = String::new();
-        if save {
-            let dir = self.s.dossier_captures.clone().map(PathBuf::from).unwrap_or_else(captures_dir);
-            let name = format!("{} {}.png", tr!("Capture"), chrono::Local::now().format("%Y-%m-%d %H.%M.%S"));
-            let p = dir.join(name);
-            saved = p.to_string_lossy().into_owned();
-            let (rgba2, wake) = (rgba.clone(), self.wake.clone());
-            std::thread::spawn(move || {
-                let _ = std::fs::create_dir_all(&dir);
-                match image::save_buffer(&p, &rgba2, w, h, image::ColorType::Rgba8) {
-                    Ok(()) => wake(Job::Info(tr!("Enregistrée : {p}", p = p.display()), false)),
-                    Err(e) => wake(Job::Info(tr!("Enregistrement impossible : {e}", e = e), true)),
-                }
-            });
-        }
-        if let Some(st) = self.store.as_mut() {
-            let t = now();
-            let e = Entry { kind: Kind::Image, t, created: t, src: "Capture".into(), w, h, path: saved, hash: store::hash(&rgba) ^ 1, ..Default::default() };
-            let (id, new) = st.add(e);
-            if new {
-                store::count(&self.dir, true);
-                let _ = self.ocr_tx.send((id, Some((rgba, w, h))));
-            }
-        }
-        self.out.hide = true;
     }
 }
 
@@ -1396,6 +1356,7 @@ mod tests {
 #[cfg(test)]
 mod tests_v2 {
     use super::*;
+    use crate::annotate::Tool;
 
     fn images(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) {
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 620.0))), events, ..Default::default() };
@@ -1465,7 +1426,11 @@ mod tests_v2 {
         a.on_job(Job::Shot(Some(Shot { rgba: vec![200; 40 * 40 * 4], w: 40, h: 40 })));
         images(&ctx, &mut a, vec![]);
         let ed = a.editor.as_mut().unwrap();
-        ed.marks.push(Mark { tool: Tool::Rect, a: (2.0, 2.0), b: (20.0, 20.0) });
+        ed.tool = Tool::Blur;
+        let c = pos2(60.0, 80.0);
+        souris(&ctx, &mut a, c - vec2(20.0, 20.0), &[c, c + vec2(5.0, 5.0)]);
+        let ed = a.editor.as_ref().unwrap();
+        assert_eq!(ed.marks.len(), 1, "flou posé");
         let avant = ed.tex.id();
         let ctrl_z = egui::Event::Key { key: egui::Key::Z, physical_key: Some(egui::Key::Z), pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
         images(&ctx, &mut a, vec![ctrl_z]);
@@ -1477,6 +1442,104 @@ mod tests_v2 {
         a.editor = None;
         images(&ctx, &mut a, vec![]);
         assert!(a.occupe.is_none());
+    }
+
+    /// Annoter : tracer, reprendre une marque, la déplacer, annuler, rétablir, supprimer ; texte et numéros.
+    #[test]
+    fn marques_reprises_et_deplacees() {
+        let (ctx, mut a) = app("marques");
+        a.on_job(Job::Shot(Some(Shot { rgba: vec![240; 400 * 300 * 4], w: 400, h: 300 })));
+        images(&ctx, &mut a, vec![]);
+        let touche = |k, modifiers| egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers };
+        let t = |a: &mut App, k, m| images(&ctx, a, vec![touche(k, m)]);
+        let n = |a: &App| a.editor.as_ref().unwrap().marks.len();
+        // cadre, puis le prendre par son bord et le déplacer de (30, 20)
+        t(&mut a, Key::R, Modifiers::NONE);
+        souris(&ctx, &mut a, pos2(60.0, 100.0), &[pos2(160.0, 180.0)]);
+        assert_eq!(n(&a), 1);
+        let avant = a.editor.as_ref().unwrap().marks[0].a;
+        t(&mut a, Key::V, Modifiers::NONE);
+        souris(&ctx, &mut a, pos2(60.0, 140.0), &[pos2(75.0, 150.0), pos2(90.0, 160.0)]);
+        let m = a.editor.as_ref().unwrap().marks[0].clone();
+        assert!(((m.a - avant) - vec2(30.0, 20.0)).length() < 1.0, "{:?} → {:?}", avant, m.a);
+        t(&mut a, Key::Z, Modifiers::COMMAND);
+        assert_eq!(a.editor.as_ref().unwrap().marks[0].a, avant, "annulé");
+        t(&mut a, Key::Y, Modifiers::COMMAND);
+        assert_eq!(a.editor.as_ref().unwrap().marks[0], m, "rétabli");
+        // deux numéros d'un clic, un texte tapé (R et B restent des lettres), validé par un clic à côté
+        t(&mut a, Key::N, Modifiers::NONE);
+        souris(&ctx, &mut a, pos2(200.0, 100.0), &[]);
+        souris(&ctx, &mut a, pos2(240.0, 100.0), &[]);
+        t(&mut a, Key::T, Modifiers::NONE);
+        souris(&ctx, &mut a, pos2(200.0, 200.0), &[]);
+        images(&ctx, &mut a, vec![touche(Key::B, Modifiers::NONE), egui::Event::Text("Bord".into())]);
+        souris(&ctx, &mut a, pos2(60.0, 250.0), &[]);
+        let ed = a.editor.as_ref().unwrap();
+        assert_eq!(ed.marks.iter().map(|m| m.tool).collect::<Vec<_>>(), [Tool::Rect, Tool::Numero, Tool::Numero, Tool::Texte]);
+        assert_eq!(ed.marks[3].texte, "Bord");
+        // supprimer la marque choisie
+        t(&mut a, Key::V, Modifiers::NONE);
+        souris(&ctx, &mut a, pos2(200.0, 100.0), &[]);
+        t(&mut a, Key::Delete, Modifiers::NONE);
+        assert_eq!(n(&a), 3);
+    }
+
+    /// File de collage : les copies s'y rangent dans l'ordre, une copie secrète jamais ; elle se ferme
+    /// après la dernière.
+    #[test]
+    fn file_de_collage() {
+        let (_ctx, mut a) = app("file");
+        let copie = |a: &mut App, t: &str| a.on_copied(clip::Copied { data: Data::Text(t.into()), src: "essai.exe".into(), title: String::new() });
+        copie(&mut a, "avant la file");
+        a.basculer_file();
+        for t in ["un", "deux", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "trois"] {
+            copie(&mut a, t);
+        }
+        let textes: Vec<String> = a.file.as_ref().unwrap().iter().map(|i| a.store.as_ref().unwrap().get(*i).unwrap().text.clone()).collect();
+        assert_eq!(textes, ["un", "deux", "trois"]);
+        for reste in [2, 1] {
+            assert_eq!(a.file_suivante(), Ok(true));
+            assert_eq!(a.file.as_ref().unwrap().len(), reste);
+        }
+        assert_eq!(a.file_suivante(), Ok(true));
+        assert!(a.file.is_none(), "fermée après la dernière");
+        assert_eq!(a.file_suivante(), Ok(false), "plus rien à coller");
+    }
+
+    /// Fenêtre rapide : la frappe reçue va à la recherche ; Entrée colle et ferme ; un secret n'est
+    /// que copié et la fenêtre reste.
+    #[test]
+    fn fenetre_rapide() {
+        use crate::clavier::Frappe;
+        let (_, mut a) = app("rapide");
+        for (i, s) in ["facture mars", "recette", "jeton inventé"].iter().enumerate() {
+            a.store.as_mut().unwrap().add(Entry { text: (*s).into(), hash: i as u64 + 1, secret: i == 2, t: now(), ..Default::default() });
+        }
+        let ctx = egui::Context::default();
+        a.ouvrir_rapide(&ctx);
+        let image = |a: &mut App, f: Vec<Frappe>| {
+            let mut events = Vec::new();
+            f.into_iter().for_each(|f| a.frappe(f, &mut events));
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), rapide::TAILLE)), events, focused: true, ..Default::default() };
+            ctx.run_ui(raw, |ui| a.frame_rapide(ui)).textures_delta.clear();
+        };
+        image(&mut a, vec![]);
+        image(&mut a, vec![]);
+        for c in ["f", "a", "c", "t"] {
+            image(&mut a, vec![Frappe::Texte(c.into())]);
+        }
+        assert_eq!(a.rapide.as_ref().unwrap().query, "fact");
+        image(&mut a, vec![Frappe::Touche(Key::Enter)]);
+        assert!(a.out.coller && a.rapide.as_ref().unwrap().fermer);
+        // le secret est en tête : Alt+1 le copie sans le coller
+        a.out = Out::default();
+        a.ouvrir_rapide(&ctx);
+        image(&mut a, vec![]);
+        let premier_secret = a.store.as_ref().unwrap().entries.iter().position(|e| e.secret).unwrap();
+        image(&mut a, vec![Frappe::Rang(premier_secret)]);
+        assert!(!a.out.coller && !a.rapide.as_ref().unwrap().fermer);
+        image(&mut a, vec![Frappe::Touche(Key::Escape)]);
+        assert!(a.rapide.as_ref().unwrap().fermer);
     }
 
     /// Image en grand : ajustée au départ, la molette zoome vers le pointeur, le double-clic revient.

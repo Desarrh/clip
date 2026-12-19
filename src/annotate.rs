@@ -1,82 +1,176 @@
-//! Annotations d'une capture : flèche, cadre, flou (pixellisation). Rastérisées sur l'image RGBA,
-//! la même fonction sert à l'aperçu et à l'export.
+//! Annotations d'une capture. Le flou et le surligneur modifient les pixels (`fond`) ; les autres
+//! marques sont des formes d'egui (`peindre`), les mêmes à l'écran et dans l'image finale.
+
+use crate::rendu;
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
+    /// choisir et déplacer une marque
+    Choisir,
     Arrow,
     Rect,
+    Ellipse,
+    Surligneur,
+    Texte,
+    Numero,
     Blur,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Mark {
     pub tool: Tool,
-    /// pixels de l'image
-    pub a: (f32, f32),
-    pub b: (f32, f32),
+    /// pixels de l'image ; texte : coins de sa boîte ; numéro : `a` est le centre
+    pub a: Pos2,
+    pub b: Pos2,
+    pub texte: String,
 }
 
-pub const RED: [u8; 4] = [229, 59, 59, 255];
+pub const RED: Color32 = Color32::from_rgb(229, 59, 59);
+const JAUNE: [u32; 3] = [255, 225, 60];
 
-/// Image finale : base + marques, dans l'ordre.
-pub fn render(base: &[u8], w: u32, h: u32, marks: &[Mark]) -> Vec<u8> {
+/// Épaisseur des traits (pixels de l'image), selon sa taille.
+pub fn epaisseur(w: u32, h: u32) -> f32 {
+    ((w.max(h) as f32) / 400.0).clamp(3.0, 8.0)
+}
+
+/// Taille du texte (pixels de l'image).
+pub fn corps(w: u32, h: u32) -> f32 {
+    epaisseur(w, h) * 7.0
+}
+
+/// Taille d'un texte posé, en pixels de l'image.
+pub fn taille_texte(ctx: &egui::Context, t: &str, corps: f32) -> Vec2 {
+    ctx.layer_painter(egui::LayerId::background()).layout_no_wrap(t.into(), FontId::proportional(corps), RED).size()
+}
+
+impl Mark {
+    pub fn rect(&self) -> Rect {
+        Rect::from_two_pos(self.a, self.b)
+    }
+
+    pub fn deplacer(&mut self, d: Vec2) {
+        self.a += d;
+        self.b += d;
+    }
+
+    /// Boîte montrée autour de la marque choisie.
+    pub fn boite(&self, ep: f32) -> Rect {
+        if self.tool == Tool::Numero { Rect::from_center_size(self.a, Vec2::splat(ep * 9.0)) } else { self.rect() }
+    }
+
+    /// Cadre et ellipse : seulement près du trait, pour atteindre ce qu'ils entourent.
+    fn touche(&self, p: Pos2, tol: f32, ep: f32) -> bool {
+        let r = self.boite(ep);
+        match self.tool {
+            Tool::Arrow => {
+                let ab = self.b - self.a;
+                let t = ((p - self.a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+                p.distance(self.a + ab * t) <= tol + ep
+            }
+            Tool::Rect => r.expand(tol).contains(p) && !r.shrink(tol).contains(p),
+            Tool::Ellipse => {
+                let d = |m: f32| ((p - r.center()) / (r.size() / 2.0 + Vec2::splat(m)).max(Vec2::splat(1.0))).length();
+                d(tol) <= 1.0 && d(-tol) >= 1.0
+            }
+            _ => r.expand(tol / 2.0).contains(p),
+        }
+    }
+}
+
+/// Marque la plus haute sous `p`.
+pub fn sous(marks: &[Mark], p: Pos2, tol: f32, ep: f32) -> Option<usize> {
+    marks.iter().rposition(|m| m.touche(p, tol, ep))
+}
+
+/// Flou et surligneur changent les pixels de l'image.
+pub fn change_les_pixels(m: &Mark) -> bool {
+    matches!(m.tool, Tool::Blur | Tool::Surligneur)
+}
+
+/// Image de base avec les flous et les surlignages.
+pub fn fond(base: &[u8], w: u32, h: u32, marks: &[Mark]) -> Vec<u8> {
     let mut img = base.to_vec();
-    let thick = ((w.max(h) as f32) / 400.0).clamp(3.0, 8.0);
     for m in marks {
         match m.tool {
-            Tool::Blur => pixelate(&mut img, w, h, m.a, m.b),
-            Tool::Rect => {
-                let (l, t, r, b) = (m.a.0.min(m.b.0), m.a.1.min(m.b.1), m.a.0.max(m.b.0), m.a.1.max(m.b.1));
-                for (p, q) in [((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))] {
-                    line(&mut img, w, h, p, q, thick);
-                }
-            }
-            Tool::Arrow => {
-                line(&mut img, w, h, m.a, m.b, thick);
-                let (dx, dy) = (m.b.0 - m.a.0, m.b.1 - m.a.1);
-                let len = (dx * dx + dy * dy).sqrt();
-                if len > 1.0 {
-                    let head = (thick * 5.0).min(len * 0.5);
-                    let (ux, uy) = (dx / len, dy / len);
-                    for s in [1.0f32, -1.0] {
-                        // pointes à ±28°
-                        let (c, sn) = (0.883f32, 0.469f32 * s);
-                        let (rx, ry) = (ux * c - uy * sn, ux * sn + uy * c);
-                        line(&mut img, w, h, m.b, (m.b.0 - rx * head, m.b.1 - ry * head), thick);
-                    }
-                }
-            }
+            Tool::Blur => pixelate(&mut img, w, h, m.rect()),
+            Tool::Surligneur => surligner(&mut img, w, h, m.rect()),
+            _ => {}
         }
     }
     img
 }
 
-/// Trait épais : disques posés le long du segment.
-fn line(img: &mut [u8], w: u32, h: u32, a: (f32, f32), b: (f32, f32), thick: f32) {
-    let r = thick / 2.0;
-    let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
-    let steps = (len / (r * 0.5).max(0.5)).ceil().max(1.0) as usize;
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let (cx, cy) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-        let (x0, x1) = ((cx - r).floor().max(0.0) as i64, ((cx + r).ceil() as i64).min(w as i64 - 1));
-        let (y0, y1) = ((cy - r).floor().max(0.0) as i64, ((cy + r).ceil() as i64).min(h as i64 - 1));
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                if (x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2) <= r * r {
-                    let o = (y as usize * w as usize + x as usize) * 4;
-                    img[o..o + 4].copy_from_slice(&RED);
-                }
+/// Dessine les autres marques : `o` = place du coin de l'image, `k` = points par pixel de l'image.
+pub fn peindre(p: &Painter, marks: &[Mark], o: Pos2, k: f32, ep: f32) {
+    let st = Stroke::new((ep * k).max(1.0), RED);
+    let e = |q: Pos2| o + q.to_vec2() * k;
+    let mut n = 0;
+    for m in marks {
+        let (a, b) = (e(m.a), e(m.b));
+        match m.tool {
+            Tool::Rect => {
+                p.rect_stroke(Rect::from_two_pos(a, b), ep * k * 0.5, st, egui::StrokeKind::Middle);
             }
+            Tool::Ellipse => {
+                let r = Rect::from_two_pos(a, b);
+                p.add(egui::epaint::EllipseShape::stroke(r.center(), r.size() / 2.0, st));
+            }
+            Tool::Arrow => {
+                let v = b - a;
+                let long = v.length();
+                if long < 1.0 {
+                    continue;
+                }
+                let u = v / long;
+                // pointe pleine, et le trait s'arrête avant son bout (sinon il dépasserait)
+                let tete = (st.width * 4.5).min(long * 0.6);
+                let cote = vec2(-u.y, u.x) * tete * 0.5;
+                p.line_segment([a, b - u * tete * 0.7], st);
+                p.circle_filled(a, st.width / 2.0, RED);
+                p.add(Shape::convex_polygon(vec![b, b - u * tete + cote, b - u * tete - cote], RED, Stroke::NONE));
+            }
+            Tool::Texte => {
+                p.text(Rect::from_two_pos(a, b).min, Align2::LEFT_TOP, &m.texte, FontId::proportional(ep * 7.0 * k), RED);
+            }
+            Tool::Numero => {
+                n += 1;
+                p.circle_filled(a, ep * 4.5 * k, RED);
+                p.text(a, Align2::CENTER_CENTER, n, FontId::new(ep * 5.5 * k, socle::theme::bold()), Color32::WHITE);
+            }
+            Tool::Blur | Tool::Surligneur | Tool::Choisir => {}
+        }
+    }
+}
+
+/// Image finale.
+pub fn render(base: &[u8], w: u32, h: u32, marks: &[Mark]) -> Vec<u8> {
+    let img = fond(base, w, h, marks);
+    if marks.iter().all(change_les_pixels) {
+        return img;
+    }
+    rendu::sur_image(img, w, h, |p| peindre(p, marks, pos2(0.0, 0.0), 1.0, epaisseur(w, h)))
+}
+
+fn bornes(r: Rect, w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let cl = |v: f32, m: u32| (v.max(0.0) as u32).min(m);
+    (cl(r.left(), w), cl(r.top(), h), cl(r.right(), w), cl(r.bottom(), h))
+}
+
+/// Multiplie par du jaune : le texte foncé reste lisible, le blanc devient jaune.
+fn surligner(img: &mut [u8], w: u32, h: u32, r: Rect) {
+    let (l, t, r, b) = bornes(r, w, h);
+    for y in t..b {
+        for x in l..r {
+            let o = ((y * w + x) * 4) as usize;
+            (0..3).for_each(|c| img[o + c] = (img[o + c] as u32 * JAUNE[c] / 255) as u8);
         }
     }
 }
 
 /// Floute en gros pixels (illisible même agrandi).
-fn pixelate(img: &mut [u8], w: u32, h: u32, a: (f32, f32), b: (f32, f32)) {
-    let cl = |v: f32, m: u32| (v.max(0.0) as u32).min(m);
-    let (l, r) = (cl(a.0.min(b.0), w), cl(a.0.max(b.0), w));
-    let (t, bt) = (cl(a.1.min(b.1), h), cl(a.1.max(b.1), h));
+fn pixelate(img: &mut [u8], w: u32, h: u32, r: Rect) {
+    let (l, t, r, bt) = bornes(r, w, h);
     let bs = 12u32;
     let mut y = t;
     while y < bt {
@@ -107,9 +201,14 @@ fn pixelate(img: &mut [u8], w: u32, h: u32, a: (f32, f32), b: (f32, f32)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub fn m(tool: Tool, a: (f32, f32), b: (f32, f32)) -> Mark {
+        Mark { tool, a: pos2(a.0, a.1), b: pos2(b.0, b.1), texte: String::new() }
+    }
+
     #[test]
     fn marques() {
-        let (w, h) = (100u32, 60u32);
+        let (w, h) = (200u32, 120u32);
         let mut base = vec![255u8; (w * h * 4) as usize];
         // damier pour vérifier le flou
         for (i, p) in base.chunks_exact_mut(4).enumerate() {
@@ -117,11 +216,32 @@ mod tests {
                 p[..3].copy_from_slice(&[0, 0, 0]);
             }
         }
-        let out = render(&base, w, h, &[Mark { tool: Tool::Rect, a: (10.0, 10.0), b: (50.0, 40.0) }, Mark { tool: Tool::Blur, a: (60.0, 0.0), b: (200.0, 100.0) }, Mark { tool: Tool::Arrow, a: (0.0, 59.0), b: (40.0, 50.0) }]);
+        let t = Mark { texte: "Ici".into(), ..m(Tool::Texte, (10.0, 60.0), (60.0, 90.0)) };
+        let marks = [m(Tool::Rect, (10.0, 10.0), (50.0, 40.0)), m(Tool::Blur, (160.0, 0.0), (300.0, 100.0)), m(Tool::Surligneur, (60.0, 0.0), (80.0, 20.0)), m(Tool::Ellipse, (90.0, 10.0), (150.0, 50.0)), t, m(Tool::Numero, (120.0, 90.0), (120.0, 90.0))];
+        let out = render(&base, w, h, &marks);
         let px = |x: u32, y: u32| &out[((y * w + x) * 4) as usize..][..4];
-        assert_eq!(px(10, 25), RED);
-        assert_eq!(px(30, 25), &base[((25 * w + 30) * 4) as usize..][..4]); // intérieur du cadre intact
-        assert_eq!(px(61, 1), px(62, 1)); // flouté : bloc uniforme
+        let avant = |x: u32, y: u32| &base[((y * w + x) * 4) as usize..][..4];
+        let rouge = RED.to_array();
+        assert_eq!(px(10, 25), rouge);
+        assert_eq!(px(30, 25), avant(30, 25), "intérieur du cadre intact");
+        assert_eq!(px(161, 1), px(162, 1), "flouté : bloc uniforme");
+        assert_eq!(px(61, 5), [255, 225, 60, 255], "blanc surligné");
+        assert_eq!(px(60, 5), [0, 0, 0, 255], "noir surligné : reste noir");
+        assert!((87..=93).any(|x| px(x, 30) == rouge), "bord de l'ellipse : {:?}", (87..=93).map(|x| px(x, 30)[0]).collect::<Vec<_>>());
+        assert_eq!(px(120, 30), avant(120, 30), "intérieur de l'ellipse intact");
+        assert_eq!(px(109, 90), rouge, "pastille du numéro");
+        let rouges = |x0: u32, y0: u32, x1: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| px(x, y) == rouge).count();
+        assert!(rouges(10, 60, 60, 90) > 20, "texte dessiné");
         assert_eq!(out.len(), base.len());
+    }
+
+    #[test]
+    fn choisir_une_marque() {
+        let v = [m(Tool::Numero, (50.0, 50.0), (50.0, 50.0)), m(Tool::Rect, (0.0, 0.0), (100.0, 100.0)), m(Tool::Arrow, (200.0, 0.0), (200.0, 100.0))];
+        let s = |x, y| sous(&v, pos2(x, y), 5.0, 3.0);
+        assert_eq!(s(50.0, 50.0), Some(0), "à travers le cadre");
+        assert_eq!(s(1.0, 40.0), Some(1), "sur le trait du cadre");
+        assert_eq!(s(203.0, 50.0), Some(2));
+        assert_eq!(s(30.0, 30.0), None);
     }
 }

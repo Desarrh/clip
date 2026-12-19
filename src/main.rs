@@ -4,12 +4,15 @@ mod annotate;
 mod app;
 mod capture;
 mod cartes;
+mod clavier;
 mod clip;
 mod coller;
 mod crypt;
 mod drag;
+mod epingle;
 mod ocr;
 mod qr;
+mod rendu;
 mod secrets;
 mod snippets;
 mod store;
@@ -46,6 +49,8 @@ enum UserEvent {
     Job(app::Job),
     /// collage direct terminé, ou la raison de l'échec
     Colle(Result<(), String>),
+    /// la fenêtre rapide demande une image
+    RapideImage(Instant),
     /// une 2e instance a été lancée : montrer l'historique
     Front,
     /// Copper demande la fermeture (mise à jour de toutes les applis) : enregistrer et quitter
@@ -72,6 +77,11 @@ struct Runner {
     dragging: bool,
     /// collage direct en cours (Entrée tenue ne le relance pas)
     collage: bool,
+    /// appuis sur « coller la suite » reçus pendant un collage
+    suites: u32,
+    /// fenêtre rapide et son contexte egui : rien n'existe tant qu'elle est fermée
+    rapide: Option<(Gfx, egui::Context)>,
+    vignettes: Vec<epingle::Vignette>,
     trace_fait: bool,
     cree_a: Instant,
     /// nouvelle version essayée : à confirmer après la première image (ou au démarrage caché)
@@ -142,15 +152,16 @@ fn hwnd_of(w: &Window) -> isize {
     }
 }
 
-/// Zone de travail de l'écran sous la souris (pixels physiques).
-fn work_area() -> (i32, i32, i32, i32) {
+/// Zone de travail de l'écran sous la souris, ou de celui où l'on travaille (`actif` ; pixels physiques).
+fn work_area(actif: bool) -> (i32, i32, i32, i32) {
     use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     unsafe {
         let mut p = POINT { x: 0, y: 0 };
         GetCursorPos(&mut p);
-        let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let c = coller::derniere();
+        let m = if actif && c != 0 { MonitorFromWindow(c as _, MONITOR_DEFAULTTONEAREST) } else { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) };
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(m, &mut mi);
@@ -159,7 +170,122 @@ fn work_area() -> (i32, i32, i32, i32) {
     }
 }
 
+/// Surface et rendu logiciel d'une fenêtre.
+fn creer_gfx(window: Rc<Window>, ctx: &egui::Context) -> Gfx {
+    let context = softbuffer::Context::new(window.clone()).expect("softbuffer");
+    let surface = softbuffer::Surface::new(&context, window.clone()).expect("surface");
+    let egui = egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), None, Some(8192));
+    Gfx { window, egui, _context: context, surface, renderer: Rc::new(RefCell::new(EguiSoftwareRender::new(ColorFieldOrder::Bgra))) }
+}
+
 impl Runner {
+    /// Ouvre la fenêtre rapide sur l'écran où l'on travaille, sans lui donner le focus.
+    fn ouvrir_rapide(&mut self, el: &ActiveEventLoop) {
+        let Some(a) = self.app.as_mut() else { return };
+        if self.rapide.is_some() {
+            return self.fermer_rapide();
+        }
+        let (x, y, w, h) = work_area(true);
+        let attrs = Window::default_attributes().with_title("Clip").with_decorations(false).with_resizable(false).with_visible(false).with_active(false).with_position(PhysicalPosition::new(x + w / 2, y + h / 2));
+        let Ok(window) = el.create_window(attrs) else { return };
+        let window = Rc::new(window);
+        let sf = window.scale_factor() as f32;
+        let t = app::rapide::TAILLE * sf;
+        let (tw, th) = ((t.x as i32).min(w), (t.y as i32).min(h));
+        let _ = window.request_inner_size(PhysicalSize::new(tw as u32, th as u32));
+        window.set_outer_position(PhysicalPosition::new(x + (w - tw) / 2, y + (h - th) / 3));
+        let ctx = egui::Context::default();
+        let p = self.proxy.clone();
+        ctx.set_request_repaint_callback(move |i| {
+            let _ = p.send_event(UserEvent::RapideImage(Instant::now() + i.delay));
+        });
+        a.ouvrir_rapide(&ctx);
+        let hwnd = hwnd_of(&window);
+        if let Ok(mut o) = watch::OWN.lock() {
+            o.push(hwnd);
+        }
+        capture::cacher_aux_partages(hwnd, a.s.cacher_partages);
+        let g = creer_gfx(window, &ctx);
+        self.rapide = Some((g, ctx));
+        self.peindre_rapide(); // première image prête avant d'être montrée
+        epingle::sans_focus(hwnd);
+        if !socle::testmode::enabled() {
+            watch::rapide(hwnd);
+        }
+        self.peindre_rapide();
+    }
+
+    fn fermer_rapide(&mut self) {
+        watch::rapide(0); // la frappe est rendue aux applis avant tout
+        if let Some((g, _)) = self.rapide.take() {
+            let h = hwnd_of(&g.window);
+            if let Ok(mut o) = watch::OWN.lock() {
+                o.retain(|x| *x != h);
+            }
+        }
+        if let Some(a) = self.app.as_mut() {
+            a.rapide = None;
+        }
+    }
+
+    fn peindre_rapide(&mut self) {
+        let (Some((g, ctx)), Some(app)) = (self.rapide.as_mut(), self.app.as_mut()) else { return };
+        let size = g.window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        let mut raw = g.egui.take_egui_input(&g.window);
+        // jamais le focus de Windows : egui ne garderait pas le curseur dans la recherche
+        socle::testmode::force_focus(&mut raw);
+        let mut out = ctx.run_ui(raw, |ui| app.frame_rapide(ui));
+        g.egui.handle_platform_output(&g.window, out.platform_output);
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        if g.surface.resize(w, h).is_err() {
+            return;
+        }
+        let Ok(mut buf) = g.surface.buffer_mut() else { return };
+        {
+            let px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut buf[..]);
+            g.renderer.borrow_mut().render(&mut BufferMutRef::new(px, w.get() as usize, h.get() as usize), &prims, &out.textures_delta, out.pixels_per_point);
+        }
+        out.textures_delta.clear(); // sinon egui s'arrête en version d'essai
+        let _ = buf.present();
+        let fermer = app.rapide.as_ref().is_none_or(|r| r.fermer);
+        let coller = std::mem::take(&mut app.out.coller);
+        if fermer {
+            self.fermer_rapide();
+        }
+        if coller {
+            self.coller(std::time::Duration::ZERO);
+        }
+    }
+
+    /// Colle l'élément suivant de la file dans la fenêtre au premier plan.
+    fn coller_suite(&mut self) {
+        if self.collage {
+            self.suites += 1;
+            return;
+        }
+        match self.app.as_mut().map(|a| a.file_suivante()) {
+            Some(Ok(true)) => self.coller(std::time::Duration::from_millis(150)),
+            Some(Err(m)) => self.dire(m),
+            _ => {}
+        }
+        if let (true, Some(g)) = (self.visible, &self.gfx) {
+            g.window.request_redraw();
+        }
+    }
+
+    /// Crée les vignettes demandées par l'interface.
+    fn epingler(&mut self, el: &ActiveEventLoop, images: Vec<image::RgbaImage>) {
+        let Some(a) = self.app.as_ref() else { return };
+        for i in images {
+            let rang = self.vignettes.len();
+            match epingle::Vignette::nouvelle(el, i, a.bord_vignette(), work_area(false), rang, a.s.cacher_partages) {
+                Some(v) => self.vignettes.push(v),
+                None => return self.dire(tr!("Épinglage impossible").into()),
+            }
+        }
+    }
+
     fn paint(&mut self) {
         let (Some(gfx), Some(app)) = (self.gfx.as_mut(), self.app.as_mut()) else { return };
         let size = gfx.window.inner_size();
@@ -167,7 +293,7 @@ impl Runner {
         let gfx_hwnd = hwnd_of(&gfx.window);
         let mut raw = gfx.egui.take_egui_input(&gfx.window);
         socle::testmode::prepare_input(&mut raw);
-        let out = self.ctx.run_ui(raw, |ui| app.frame(ui));
+        let mut out = self.ctx.run_ui(raw, |ui| app.frame(ui));
         gfx.egui.handle_platform_output(&gfx.window, out.platform_output);
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         if gfx.surface.resize(w, h).is_err() {
@@ -184,6 +310,7 @@ impl Runner {
             let mut target = BufferMutRef::new(px, w.get() as usize, h.get() as usize);
             gfx.renderer.borrow_mut().render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
         }
+        out.textures_delta.clear(); // sinon egui s'arrête en version d'essai
         let _ = buf.present();
         self.confirmer_essai();
         self.mesures(&gfx_hwnd);
@@ -223,8 +350,15 @@ impl Runner {
         if let (true, Some(png)) = (socle::testmode::enabled(), std::env::var_os("MEMOIRE_CAPTURE")) {
             let attente = std::env::var("MEMOIRE_CAPTURE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500u64);
             if self.cree_a.elapsed().as_millis() as u64 >= attente {
-                if let Some((w, h, px)) = socle::testmode::capture(*hwnd) {
-                    let _ = image::save_buffer(&png, &px, w, h, image::ColorType::Rgba8);
+                let mut sortie = PathBuf::from(&png);
+                let autres = self.rapide.iter().map(|r| hwnd_of(&r.0.window)).chain(self.vignettes.iter().map(|v| v.hwnd()));
+                for (i, h) in std::iter::once(*hwnd).chain(autres).enumerate() {
+                    if i > 0 {
+                        sortie = PathBuf::from(&png).with_extension(format!("{i}.png")); // fenêtre rapide, vignettes
+                    }
+                    if let Some((w, h, px)) = socle::testmode::capture(h) {
+                        let _ = image::save_buffer(&sortie, &px, w, h, image::ColorType::Rgba8);
+                    }
                 }
                 std::process::exit(0);
             }
@@ -235,7 +369,15 @@ impl Runner {
     /// Applique ce que l'interface a demandé (cacher, capturer, redimensionner, quitter).
     fn after_frame(&mut self) {
         let Some(app) = self.app.as_mut() else { return };
-        let out = std::mem::take(&mut app.out);
+        let mut out = std::mem::take(&mut app.out);
+        // les vignettes ont besoin de la boucle d'événements : créées juste après (`about_to_wait`)
+        app.out.epingler = std::mem::take(&mut out.epingler);
+        if out.fermer_vignettes {
+            self.vignettes.clear();
+        }
+        if out.partages {
+            self.vignettes.iter().for_each(|v| capture::cacher_aux_partages(v.hwnd(), app.s.cacher_partages));
+        }
         if out.quit {
             self.quitter();
         }
@@ -246,7 +388,7 @@ impl Runner {
             self.hide();
         }
         if out.coller {
-            self.coller();
+            self.coller(std::time::Duration::ZERO);
         }
         if out.capture {
             self.start_capture();
@@ -260,7 +402,7 @@ impl Runner {
     }
 
     /// Le contenu choisi est dans le presse-papiers : le coller dans la fenêtre d'avant.
-    fn coller(&mut self) {
+    fn coller(&mut self, repos: std::time::Duration) {
         if self.collage || socle::testmode::enabled() {
             return;
         }
@@ -268,7 +410,7 @@ impl Runner {
             Ok(c) => {
                 self.collage = true;
                 let p = self.proxy.clone();
-                coller::lancer(c, move |r| {
+                coller::lancer(c, repos, move |r| {
                     let _ = p.send_event(UserEvent::Colle(r));
                 });
             }
@@ -277,6 +419,9 @@ impl Runner {
     }
 
     fn dire(&mut self, m: String) {
+        if !self.visible {
+            return watch::bulle(m);
+        }
         if let Some(a) = self.app.as_mut() {
             a.toast(m, true);
         }
@@ -317,10 +462,10 @@ impl Runner {
     /// Place la fenêtre au centre de l'écran sous la souris ; `content` = taille voulue (éditeur).
     fn place(&mut self, content: Option<egui::Vec2>) {
         let Some(g) = &self.gfx else { return };
-        let (x, y, w, h) = work_area();
+        let (x, y, w, h) = work_area(false);
         let sf = g.window.scale_factor();
         let (cw, ch) = match content {
-            Some(v) => ((v.x as f64 + 24.0 * sf).min(w as f64 * 0.92).max(520.0 * sf), (v.y as f64 + 70.0 * sf).min(h as f64 * 0.92).max(320.0 * sf)),
+            Some(v) => ((v.x as f64 + 24.0 * sf).min(w as f64 * 0.92).max(640.0 * sf), (v.y as f64 + 70.0 * sf).min(h as f64 * 0.92).max(320.0 * sf)),
             None => ((1120.0 * sf).min(w as f64 * 0.9), (720.0 * sf).min(h as f64 * 0.85)),
         };
         // captures de test au cadrage des maquettes : `MEMOIRE_TAILLE=1600x1000` (pixels)
@@ -392,7 +537,7 @@ impl ApplicationHandler<UserEvent> for Runner {
         let attrs = Window::default_attributes()
             .with_title("Clip")
             .with_inner_size(LogicalSize::new(1120.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(520.0, 320.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 320.0))
             .with_window_icon(window_icon())
             .with_visible(false)
             .with_active(false);
@@ -404,10 +549,7 @@ impl ApplicationHandler<UserEvent> for Runner {
         if let Ok(mut o) = watch::OWN.lock() {
             o.push(hwnd);
         }
-        let context = softbuffer::Context::new(window.clone()).expect("softbuffer");
-        let surface = softbuffer::Surface::new(&context, window.clone()).expect("surface");
-        let egui = egui_winit::State::new(self.ctx.clone(), egui::ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), None, Some(8192));
-        let renderer = Rc::new(RefCell::new(EguiSoftwareRender::new(ColorFieldOrder::Bgra)));
+        let gfx = creer_gfx(window, &self.ctx);
         // captures de test au cadrage des maquettes (rendues à 1,25) : `MEMOIRE_ZOOM=1.25`
         if let Some(z) = std::env::var("MEMOIRE_ZOOM").ok().filter(|_| test).and_then(|v| v.parse::<f32>().ok()) {
             self.ctx.set_zoom_factor(z);
@@ -425,7 +567,7 @@ impl ApplicationHandler<UserEvent> for Runner {
             });
             a.hwnd = hwnd;
             a.cacher_partages();
-            let r = renderer.clone();
+            let r = gfx.renderer.clone();
             a.donner_fenetre(hwnd, move |px, w, h| {
                 if let Ok(mut r) = r.try_borrow_mut() {
                     r.blit_canvas_to_buffer(&mut BufferMutRef::new(bytemuck::cast_slice_mut(px), w, h));
@@ -438,7 +580,7 @@ impl ApplicationHandler<UserEvent> for Runner {
                 autostart(a.s.demarrage_windows);
                 let px = self.proxy.clone();
                 watch::start(
-                    watch::Config { history: a.s.raccourci_historique.clone(), fallback: a.s.raccourci_secours.clone(), capture: a.s.raccourci_capture.clone(), passthrough: a.s.laisser_raccourci.clone() },
+                    a.config_veille(),
                     Box::new(move |e| {
                         let _ = px.send_event(UserEvent::Watch(e));
                     }),
@@ -446,7 +588,7 @@ impl ApplicationHandler<UserEvent> for Runner {
             }
             self.app = Some(a);
         }
-        self.gfx = Some(Gfx { window, egui, _context: context, surface, renderer });
+        self.gfx = Some(gfx);
         if test || !self.start_hidden {
             self.show(true);
         } else {
@@ -454,7 +596,23 @@ impl ApplicationHandler<UserEvent> for Runner {
         }
     }
 
-    fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(i) = self.vignettes.iter().position(|v| v.id() == id) {
+            if self.vignettes[i].evenement(&event) {
+                self.vignettes.remove(i);
+            }
+            return;
+        }
+        if let Some((g, _)) = self.rapide.as_mut().filter(|r| r.0.window.id() == id) {
+            let r = g.egui.on_window_event(&g.window, &event);
+            match event {
+                WindowEvent::RedrawRequested => self.peindre_rapide(),
+                WindowEvent::CloseRequested => self.fermer_rapide(),
+                _ if r.repaint => g.window.request_redraw(),
+                _ => {}
+            }
+            return;
+        }
         let Some(gfx) = self.gfx.as_mut() else { return };
         let resp = gfx.egui.on_window_event(&gfx.window, &event);
         match event {
@@ -492,7 +650,7 @@ impl ApplicationHandler<UserEvent> for Runner {
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
             UserEvent::RepaintAt(t) => {
                 // fenêtre cachée : la réponse d'une recherche de mise à jour arrive ici
@@ -511,8 +669,19 @@ impl ApplicationHandler<UserEvent> for Runner {
                 self.collage = false;
                 match r {
                     Ok(()) if self.app.as_ref().is_some_and(|a| a.on_top) => {}
-                    Ok(()) => self.hide(),
+                    Ok(()) if self.visible => self.hide(),
+                    Ok(()) => {}
                     Err(m) => self.dire(m),
+                }
+                if self.suites > 0 {
+                    self.suites -= 1;
+                    self.coller_suite();
+                }
+            }
+            UserEvent::RapideImage(t) => {
+                // pas d'animation ni de minuterie ici : seules les images immédiates comptent
+                if let (true, Some((g, _))) = (t <= Instant::now() + std::time::Duration::from_millis(50), &self.rapide) {
+                    g.window.request_redraw();
                 }
             }
             UserEvent::Front => self.show(true),
@@ -554,7 +723,29 @@ impl ApplicationHandler<UserEvent> for Runner {
                         self.show(true);
                     }
                 }
-                watch::Event::Capture => self.start_capture(),
+                watch::Event::Capture => {
+                    self.fermer_rapide();
+                    self.start_capture()
+                }
+                watch::Event::Rapide => self.ouvrir_rapide(el),
+                watch::Event::RapideFermer => self.fermer_rapide(),
+                watch::Event::RapideFocus => {
+                    if let Some((g, _)) = &self.rapide {
+                        g.window.focus_window();
+                    }
+                }
+                watch::Event::Frappe(f) => {
+                    if let (Some((g, _)), Some(a)) = (self.rapide.as_mut(), self.app.as_mut()) {
+                        a.frappe(f, &mut g.egui.egui_input_mut().events);
+                        g.window.request_redraw();
+                    }
+                }
+                watch::Event::CollerSuivant => self.coller_suite(),
+                watch::Event::File => {
+                    if let Some(a) = self.app.as_mut() {
+                        a.basculer_file();
+                    }
+                }
                 watch::Event::Quit => self.quitter(),
                 watch::Event::Update => {
                     if let Some(a) = self.app.as_ref() {
@@ -571,6 +762,7 @@ impl ApplicationHandler<UserEvent> for Runner {
                     if let Some(a) = self.app.as_mut() {
                         a.basculer_partages();
                     }
+                    self.after_frame();
                 }
                 watch::Event::Warn(m) => {
                     if let Some(a) = self.app.as_mut() {
@@ -600,6 +792,14 @@ impl ApplicationHandler<UserEvent> for Runner {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let images = self.app.as_mut().map(|a| std::mem::take(&mut a.out.epingler)).unwrap_or_default();
+        if !images.is_empty() {
+            self.epingler(el, images);
+        }
+        // capture de test de la fenêtre rapide
+        if socle::testmode::enabled() && self.trace_fait && self.rapide.is_none() && std::env::var("MEMOIRE_SCENE").is_ok_and(|s| s.starts_with("rapide")) {
+            self.ouvrir_rapide(el);
+        }
         // fenêtre cachée (l'appli vit dans la zone de notification) : la recherche quotidienne part
         // quand même, au plus une fois par heure
         let cache = !self.visible && !socle::testmode::enabled() && self.app.is_some();
@@ -779,7 +979,7 @@ fn main() {
     ctx.set_request_repaint_callback(move |info| {
         let _ = p2.send_event(UserEvent::RepaintAt(Instant::now() + info.delay));
     });
-    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, collage: false, trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
+    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, collage: false, suites: 0, rapide: None, vignettes: Vec::new(), trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
     let _ = event_loop.run_app(&mut runner);
 }
 

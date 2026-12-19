@@ -36,6 +36,10 @@ pub fn noter(h: HWND) {
     }
 }
 
+pub fn derniere() -> isize {
+    CIBLE.load(Ordering::Relaxed)
+}
+
 /// Niveau d'intégrité d'un processus ; `None` si Windows refuse de le dire (appli protégée).
 fn niveau(pid: u32) -> Option<u32> {
     unsafe {
@@ -84,9 +88,9 @@ fn verifier(c: isize) -> Result<isize, String> {
 }
 
 /// Touches du geste (Entrée, Alt+1…9) et modificateurs encore enfoncés ?
-fn touches_enfoncees() -> bool {
+pub fn touches_enfoncees() -> bool {
     let bas = |k: u16| unsafe { GetAsyncKeyState(k as i32) } < 0;
-    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_RETURN].into_iter().any(bas) || (b'1'..=b'9').any(|k| bas(k as u16)) || (VK_NUMPAD1..=VK_NUMPAD9).any(bas)
+    [VK_ESCAPE, VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_RETURN].into_iter().any(bas) || bas(VK_V) || (b'1'..=b'9').any(|k| bas(k as u16)) || (VK_NUMPAD1..=VK_NUMPAD9).any(bas)
 }
 
 fn attendre(ms: u64, mut f: impl FnMut() -> bool) -> bool {
@@ -101,8 +105,13 @@ fn attendre(ms: u64, mut f: impl FnMut() -> bool) -> bool {
 }
 
 /// Rend la main à `cible` et y envoie Ctrl+V, sur un fil à part ; `fin` reçoit le résultat.
-pub fn lancer(cible: isize, fin: impl FnOnce(Result<(), String>) + Send + 'static) {
-    std::thread::spawn(move || fin(coller(cible)));
+/// `repos` : délai avant `fin`, pour que l'appli ait lu le presse-papiers avant qu'on le change (file).
+pub fn lancer(cible: isize, repos: Duration, fin: impl FnOnce(Result<(), String>) + Send + 'static) {
+    std::thread::spawn(move || {
+        let r = coller(cible);
+        std::thread::sleep(repos);
+        fin(r)
+    });
 }
 
 fn coller(cible: isize) -> Result<(), String> {

@@ -304,3 +304,27 @@ Copié, mais pas collé : cette appli tourne en administrateur. Faites Ctrl+V de
 Copié, mais pas collé : une touche est restée enfoncée = Copied but not pasted: a key was still held down
 Copié, mais pas collé : la fenêtre d'avant n'a pas repris la main = Copied but not pasted: the previous window didn't come back to the front
 Copié, mais pas collé : Windows a refusé la touche = Copied but not pasted: Windows blocked the keystroke
+
+# --- File de collage, fenêtre rapide, vignettes, annotation ---
+File de collage = Paste queue
+File de collage (Ctrl+Q) = Paste queue (Ctrl+Q)
+Arrêter la file de collage = Stop the paste queue
+File de collage : copier plusieurs choses, les coller une à une = Paste queue: copy several things, paste them one by one
+File ouverte : copiez, tout s'y range dans l'ordre = Queue open: whatever you copy is added in order
+File : {n} à coller avec {k} = Queue: {n} to paste with {k}
+Arrêter la file = Stop the queue
+Coller la suite de la file = Paste next in queue
+Fenêtre rapide = Quick window
+Tapez pour chercher = Type to search
+Entrée colle  ·  Alt+1…9  ·  Échap ferme = Enter pastes  ·  Alt+1…9  ·  Esc closes
+Entrée copie  ·  Alt+1…9  ·  Échap ferme = Enter copies  ·  Alt+1…9  ·  Esc closes
+{a} est déjà pris : choisissez un autre raccourci dans les réglages = {a} is taken. Pick another shortcut in Settings.
+Épingler à l'écran = Pin to screen
+Épingler à l'écran (P) = Pin to screen (P)
+Épingler à l'écran (Ctrl+Maj+P) = Pin to screen (Ctrl+Shift+P)
+Fermer les vignettes épinglées à l'écran = Close everything pinned to the screen
+Épinglage impossible = Couldn't pin to the screen
+Secret masqué : révélez-le d'abord (Ctrl+R) = Hidden secret. Reveal it first (Ctrl+R).
+Ellipse (E) = Ellipse (E)
+Surligneur (S) = Highlighter (S)
+Numéro d'étape (N) = Step number (N)
