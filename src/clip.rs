@@ -221,6 +221,10 @@ fn global(bytes: &[u8]) -> HANDLE {
 /// Remplace le presse-papiers. `hwnd` : une fenêtre à nous (le propriétaire, pour ignorer notre propre copie).
 /// `secret` : demande à Windows de ne le garder ni dans Win+V ni dans le cloud.
 pub fn write(hwnd: HWND, data: &Data, secret: bool) -> Result<(), String> {
+    // essais : jamais le vrai presse-papiers de l'utilisateur
+    if cfg!(test) || socle::testmode::enabled() {
+        return Ok(());
+    }
     let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
     match data {
         Data::Text(s) => parts.push((CF_UNICODETEXT as u32, s.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect())),

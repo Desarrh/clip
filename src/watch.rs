@@ -23,6 +23,8 @@ pub enum Event {
     Capture,
     Quit,
     TogglePause,
+    /// « Cacher aux partages d'écran » dans le menu de l'icône (visible même à travers un partage)
+    ToggleCache,
     /// « Mettre à jour » dans le menu de l'icône
     Update,
     /// raccourci refusé par Windows (déjà pris) : message pour l'utilisateur
@@ -58,6 +60,8 @@ const TIMER_CLEAR: usize = 7;
 static CLEAR_SEQ: AtomicIsize = AtomicIsize::new(0);
 /// version à installer (`v0.12.0`), pour l'entrée « Mettre à jour » du menu de l'icône
 static MAJ: Mutex<Option<String>> = Mutex::new(None);
+/// Clip est caché aux partages d'écran (coche du menu de l'icône)
+pub static CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static HISTORY_ON: AtomicIsize = AtomicIsize::new(0);
 
 /// Dit au menu de l'icône quelle version attend (aucune : `None`).
@@ -132,7 +136,8 @@ fn apply_hotkeys(hwnd: HWND, warn: bool) {
     }
 }
 
-unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, fg: HWND, _: i32, _: i32, _: u32, _: u32) {
+    crate::coller::noter(fg);
     let h = HWND_WATCH.load(Ordering::Relaxed) as HWND;
     let has_pass = CONFIG.lock().ok().is_some_and(|c| c.as_ref().is_some_and(|c| !c.passthrough.is_empty()));
     if has_pass {
@@ -168,6 +173,7 @@ fn menu(hwnd: HWND) {
         AppendMenuW(m, MF_STRING, 1, wide(&format!("{}\t{}", tr!("Historique"), socle::i18n::keys(&hist))).as_ptr());
         AppendMenuW(m, MF_STRING, 2, wide(&format!("{}\t{}", tr!("Capture"), socle::i18n::keys(&cap))).as_ptr());
         AppendMenuW(m, MF_STRING, 3, wide(tr!("Mettre en pause / reprendre")).as_ptr());
+        AppendMenuW(m, if CACHE.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING }, 6, wide(tr!("Cacher Clip aux partages d'écran")).as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         if let Some(v) = MAJ.lock().ok().and_then(|v| v.clone()) {
             AppendMenuW(m, MF_STRING, 5, wide(&tr!("Mettre à jour ({v})", v = v)).as_ptr());
@@ -184,6 +190,7 @@ fn menu(hwnd: HWND) {
             3 => send(Event::TogglePause),
             4 => send(Event::Quit),
             5 => send(Event::Update),
+            6 => send(Event::ToggleCache),
             _ => {}
         }
     }
@@ -279,6 +286,7 @@ pub fn start(cfg: Config, sink: Sink) {
             AddClipboardFormatListener(hwnd);
             apply_hotkeys(hwnd, true);
             tray(hwnd, NIM_ADD);
+            crate::coller::noter(GetForegroundWindow());
             SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

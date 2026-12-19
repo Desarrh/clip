@@ -792,6 +792,10 @@ impl App {
             self.scroll_to_sel = true;
         }
         if enter {
+            self.run_command("coller");
+        }
+        // Ctrl+C : copier sans coller (sauf si du texte est choisi dans la recherche ou l'aperçu)
+        if vide && !self.detail && ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
             self.run_command("copier");
         }
         if esc {
@@ -803,13 +807,13 @@ impl App {
                 self.multi.clear()
             }
         }
-        // Alt+1…9 : copier la n-ième carte affichée
+        // Alt+1…9 : coller (ou copier) la n-ième carte affichée
         let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
         if let Some(k) = nums.iter().position(|k| ctx.input_mut(|i| i.consume_key(Modifiers::ALT, *k))) {
             if let Some(&id) = self.results.get(k) {
                 self.sel = k;
                 self.multi.clear();
-                self.copy_entry(id, None);
+                self.coller(&[id]);
             }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C)) {
@@ -1126,6 +1130,13 @@ impl App {
         let mut copie = self.s.fermer_apres_copie;
         if ui.checkbox(&mut copie, tr!("Fermer après une copie")).changed() {
             self.run_command("fermer_copie");
+        }
+        if ui.checkbox(&mut self.s.coller_direct, tr!("Entrée colle dans la fenêtre d'avant")).on_hover_text(tr!("Décoché : Entrée et Alt+1…9 copient seulement")).changed() {
+            self.saver.touch();
+        }
+        let mut cache = self.s.cacher_partages;
+        if ui.checkbox(&mut cache, tr!("Cacher Clip aux partages d'écran")).on_hover_text(tr!("Absent des partages, des enregistrements et de la prise en main à distance. À décocher aussi depuis l'icône près de l'horloge.")).changed() {
+            self.basculer_partages();
         }
         ui.add_space(14.0);
         self.raccourcis(ui, op);

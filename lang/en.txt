@@ -291,3 +291,16 @@ Ouvrir = Open
 Une variable inconnue reste telle quelle · {a} et {b} donnent une accolade · double-clic dans la liste : copier = An unknown variable stays as is · {a} and {b} give a brace · double-click in the list: copy
 Aucun résultat. = No results.
 Mettre à jour ({v}) = Update ({v})
+
+# --- Coller directement, partages d'écran ---
+Cacher Clip aux partages d'écran = Hide Clip from screen sharing
+Absent des partages, des enregistrements et de la prise en main à distance. À décocher aussi depuis l'icône près de l'horloge. = Left out of screen sharing, recordings and remote control. You can also turn this off from the icon near the clock.
+Entrée colle dans la fenêtre d'avant = Enter pastes into the previous window
+Décoché : Entrée et Alt+1…9 copient seulement = Unchecked: Enter and Alt+1…9 only copy
+Coller l'entrée (copier : Ctrl+C) = Paste item (copy: Ctrl+C)
+Secret copié, pas collé : révélez-le d'abord (Ctrl+R) = Secret copied, not pasted. Reveal it first (Ctrl+R).
+Copié, mais pas collé : la fenêtre d'avant n'est plus là = Copied but not pasted: the previous window is gone
+Copié, mais pas collé : cette appli tourne en administrateur. Faites Ctrl+V dedans. = Copied but not pasted: that app runs as administrator. Press Ctrl+V in it.
+Copié, mais pas collé : une touche est restée enfoncée = Copied but not pasted: a key was still held down
+Copié, mais pas collé : la fenêtre d'avant n'a pas repris la main = Copied but not pasted: the previous window didn't come back to the front
+Copié, mais pas collé : Windows a refusé la touche = Copied but not pasted: Windows blocked the keystroke

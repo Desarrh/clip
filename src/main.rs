@@ -5,6 +5,7 @@ mod app;
 mod capture;
 mod cartes;
 mod clip;
+mod coller;
 mod crypt;
 mod drag;
 mod ocr;
@@ -43,6 +44,8 @@ enum UserEvent {
     RepaintAt(Instant),
     Watch(watch::Event),
     Job(app::Job),
+    /// collage direct terminé, ou la raison de l'échec
+    Colle(Result<(), String>),
     /// une 2e instance a été lancée : montrer l'historique
     Front,
     /// Copper demande la fermeture (mise à jour de toutes les applis) : enregistrer et quitter
@@ -67,6 +70,8 @@ struct Runner {
     focused: bool,
     defocus_at: Instant,
     dragging: bool,
+    /// collage direct en cours (Entrée tenue ne le relance pas)
+    collage: bool,
     trace_fait: bool,
     cree_a: Instant,
     /// nouvelle version essayée : à confirmer après la première image (ou au démarrage caché)
@@ -240,6 +245,9 @@ impl Runner {
         if out.hide {
             self.hide();
         }
+        if out.coller {
+            self.coller();
+        }
         if out.capture {
             self.start_capture();
         }
@@ -248,6 +256,32 @@ impl Runner {
         }
         if let Some((text, files)) = out.drag {
             self.drag(text, files);
+        }
+    }
+
+    /// Le contenu choisi est dans le presse-papiers : le coller dans la fenêtre d'avant.
+    fn coller(&mut self) {
+        if self.collage || socle::testmode::enabled() {
+            return;
+        }
+        match coller::cible() {
+            Ok(c) => {
+                self.collage = true;
+                let p = self.proxy.clone();
+                coller::lancer(c, move |r| {
+                    let _ = p.send_event(UserEvent::Colle(r));
+                });
+            }
+            Err(m) => self.dire(m),
+        }
+    }
+
+    fn dire(&mut self, m: String) {
+        if let Some(a) = self.app.as_mut() {
+            a.toast(m, true);
+        }
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
         }
     }
 
@@ -390,6 +424,7 @@ impl ApplicationHandler<UserEvent> for Runner {
                 let _ = px.send_event(UserEvent::MajReveil);
             });
             a.hwnd = hwnd;
+            a.cacher_partages();
             let r = renderer.clone();
             a.donner_fenetre(hwnd, move |px, w, h| {
                 if let Ok(mut r) = r.try_borrow_mut() {
@@ -472,6 +507,14 @@ impl ApplicationHandler<UserEvent> for Runner {
                     self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
                 }
             }
+            UserEvent::Colle(r) => {
+                self.collage = false;
+                match r {
+                    Ok(()) if self.app.as_ref().is_some_and(|a| a.on_top) => {}
+                    Ok(()) => self.hide(),
+                    Err(m) => self.dire(m),
+                }
+            }
             UserEvent::Front => self.show(true),
             UserEvent::Fermer => self.quitter(),
             UserEvent::MajReveil => {
@@ -522,6 +565,11 @@ impl ApplicationHandler<UserEvent> for Runner {
                 watch::Event::TogglePause => {
                     if let Some(a) = self.app.as_mut() {
                         a.paused = !a.paused;
+                    }
+                }
+                watch::Event::ToggleCache => {
+                    if let Some(a) = self.app.as_mut() {
+                        a.basculer_partages();
                     }
                 }
                 watch::Event::Warn(m) => {
@@ -731,7 +779,7 @@ fn main() {
     ctx.set_request_repaint_callback(move |info| {
         let _ = p2.send_event(UserEvent::RepaintAt(Instant::now() + info.delay));
     });
-    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
+    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, collage: false, trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
     let _ = event_loop.run_app(&mut runner);
 }
 

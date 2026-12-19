@@ -46,6 +46,10 @@ pub struct Settings {
     /// comme Win+V : la fenêtre se ferme quand on clique ailleurs (faux : elle reste ouverte
     /// jusqu'à Échap ou au raccourci)
     pub fermer_perte_focus: bool,
+    /// Entrée et Alt+1…9 collent dans la fenêtre d'avant (faux : copier seulement)
+    pub coller_direct: bool,
+    /// fenêtres de Clip absentes des partages et enregistrements d'écran
+    pub cacher_partages: bool,
     /// « fr », « en », ou vide = langue de Windows
     pub langue: String,
     /// fond (uni par défaut), accent, animations
@@ -72,6 +76,8 @@ impl Default for Settings {
             dossier_captures: None,
             fermer_apres_copie: false,
             fermer_perte_focus: false,
+            coller_direct: true,
+            cacher_partages: true,
             langue: String::new(),
             apparence: Default::default(),
             maj: Default::default(),
@@ -106,6 +112,8 @@ pub struct Out {
     pub hide: bool,
     pub quit: bool,
     pub capture: bool,
+    /// le presse-papiers est prêt : coller dans la fenêtre d'avant
+    pub coller: bool,
     pub resize: Option<Vec2>,
     /// glisser-déposer à lancer : texte et/ou fichiers
     pub drag: Option<(Option<String>, Vec<PathBuf>)>,
@@ -674,34 +682,67 @@ impl App {
     // ---------- actions ----------
 
     fn copy_entry(&mut self, id: u64, tf: Option<transform::Transform>) {
-        let Some(st) = self.store.as_ref() else { return };
-        let Some(e) = st.get(id).cloned() else { return };
+        match self.ecrire_entree(id, tf) {
+            Ok(true) => self.copied(),
+            Ok(false) => {}
+            Err(m) => self.toast(m, true),
+        }
+    }
+
+    /// Met une entrée dans le presse-papiers (`false` : entrée disparue).
+    fn ecrire_entree(&mut self, id: u64, tf: Option<transform::Transform>) -> Result<bool, String> {
+        let Some(st) = self.store.as_ref() else { return Ok(false) };
+        let Some(e) = st.get(id).cloned() else { return Ok(false) };
         let data = match e.kind {
             Kind::Text => match tf {
-                Some(t) => match transform::apply(t, &e.text) {
-                    Ok(s) => Data::Text(s),
-                    Err(m) => return self.toast(m, true),
-                },
+                Some(t) => Data::Text(transform::apply(t, &e.text)?),
                 None => Data::Text(e.text.clone()),
             },
             Kind::Files => Data::Files(e.text.lines().map(String::from).collect()),
-            Kind::Image => match st.load_image(id) {
-                Ok((rgba, w, h)) => Data::Image { rgba, w, h },
-                Err(m) => return self.toast(m, true),
-            },
-        };
-        match clip::write(self.hwnd as _, &data, e.secret) {
-            Ok(()) => {
-                if let Some(st) = self.store.as_mut() {
-                    st.update(id, true, |_| {});
-                }
-                if e.secret && self.s.effacer_secrets_30s {
-                    crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
-                }
-                self.copied();
+            Kind::Image => {
+                let (rgba, w, h) = st.load_image(id)?;
+                Data::Image { rgba, w, h }
             }
+        };
+        clip::write(self.hwnd as _, &data, e.secret)?;
+        if let Some(st) = self.store.as_mut() {
+            st.update(id, true, |_| {});
+        }
+        if e.secret && self.s.effacer_secrets_30s {
+            crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
+        }
+        Ok(true)
+    }
+
+    /// Entrée ou Alt+1…9 : copier, puis coller dans la fenêtre d'avant. Un secret encore masqué est
+    /// seulement copié : il faut le révéler (Ctrl+R) pour le coller d'ici.
+    fn coller(&mut self, ids: &[u64]) {
+        let masque = self.store.as_ref().is_some_and(|st| ids.iter().any(|i| !self.revealed.contains(i) && st.get(*i).is_some_and(|e| e.secret)));
+        if !self.s.coller_direct || masque {
+            self.copy_many(ids);
+            if self.s.coller_direct && !self.out.hide {
+                self.toast(tr!("Secret copié, pas collé : révélez-le d'abord (Ctrl+R)"), false);
+            }
+            return;
+        }
+        match self.ecrire(ids) {
+            Ok(ok) => self.out.coller = ok,
             Err(m) => self.toast(m, true),
         }
+    }
+
+    /// Pose ou retire la protection contre les partages d'écran selon le réglage.
+    pub fn cacher_partages(&self) {
+        crate::watch::CACHE.store(self.s.cacher_partages, std::sync::atomic::Ordering::Relaxed);
+        crate::capture::cacher_aux_partages(self.hwnd, self.s.cacher_partages);
+    }
+
+    pub fn basculer_partages(&mut self) {
+        self.s.cacher_partages = !self.s.cacher_partages;
+        self.cacher_partages();
+        self.saver.touch();
+        // depuis le menu de l'icône, fenêtre cachée : aucune image ne viendrait l'enregistrer
+        let _ = self.saver.flush(nom_reglages(), &self.s);
     }
 
     fn copied(&mut self) {
@@ -748,28 +789,29 @@ impl App {
 
     /// Copie plusieurs entrées : textes fusionnés (une ligne entre chaque), ou fichiers si images/fichiers.
     fn copy_many(&mut self, ids: &[u64]) {
-        if ids.len() == 1 {
-            return self.copy_entry(ids[0], None);
+        match self.ecrire(ids) {
+            Ok(true) => self.copied(),
+            Ok(false) => {}
+            Err(m) => self.toast(m, true),
         }
-        let (text, files) = match self.gather(ids) {
-            Ok(v) => v,
-            Err(m) => return self.toast(m, true),
-        };
+    }
+
+    fn ecrire(&mut self, ids: &[u64]) -> Result<bool, String> {
+        if ids.len() == 1 {
+            return self.ecrire_entree(ids[0], None);
+        }
+        let (text, files) = self.gather(ids)?;
         let data = match (text, files.is_empty()) {
             (Some(t), true) => Data::Text(t),
             (_, false) => Data::Files(files.iter().map(|p| p.to_string_lossy().into_owned()).collect()),
-            (None, true) => return,
+            (None, true) => return Ok(false),
         };
         let secret = self.store.as_ref().is_some_and(|st| ids.iter().any(|i| st.get(*i).is_some_and(|e| e.secret)));
-        match clip::write(self.hwnd as _, &data, secret) {
-            Ok(()) => {
-                if secret && self.s.effacer_secrets_30s {
-                    crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
-                }
-                self.copied();
-            }
-            Err(m) => self.toast(m, true),
+        clip::write(self.hwnd as _, &data, secret)?;
+        if secret && self.s.effacer_secrets_30s {
+            crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
         }
+        Ok(true)
     }
 
     fn start_drag(&mut self, ids: &[u64]) {
@@ -806,7 +848,7 @@ impl App {
         let e = self.selected();
         let text = e.is_some_and(|e| e.kind == Kind::Text);
         let mut v = vec![
-            Command::new("copier", tr!("Copier l'entrée")).group(tr!("Entrée")).keys("Entrée").icon(Icon::Copy).enabled(e.is_some()),
+            Command::new("coller", if self.s.coller_direct { tr!("Coller l'entrée (copier : Ctrl+C)") } else { tr!("Copier l'entrée") }).group(tr!("Entrée")).keys("Entrée").icon(Icon::Copy).enabled(e.is_some()),
             Command::new("epingler", tr!("Épingler / désépingler")).group(tr!("Entrée")).keys("Ctrl+P").icon(Icon::Pin).enabled(e.is_some()),
             Command::new("supprimer", tr!("Supprimer l'entrée")).group(tr!("Entrée")).keys("Suppr").icon(Icon::Trash).enabled(e.is_some()),
             Command::new("reveler", tr!("Révéler le secret")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.secret)),
@@ -874,6 +916,12 @@ impl App {
             "jour_avant" => self.changer_jour(true),
             "jour_apres" => self.changer_jour(false),
             "aujourdhui" => self.jour_vu = None,
+            "coller" => {
+                let ids = self.targets();
+                if !ids.is_empty() {
+                    self.coller(&ids)
+                }
+            }
             "copier" => {
                 let ids = self.targets();
                 if !ids.is_empty() {
@@ -1383,6 +1431,33 @@ mod tests_v2 {
         assert!(!a.detail);
     }
 
+    /// Entrée et Alt+1…9 collent ; réglage décoché : copie seulement ; un secret masqué n'est
+    /// jamais collé, il l'est après Ctrl+R.
+    #[test]
+    fn coller_direct() {
+        let (ctx, mut a) = app("coller");
+        let st = a.store.as_mut().unwrap();
+        let (secret, _) = st.add(Entry { text: "jeton inventé".into(), secret: true, hash: 1, t: now(), ..Default::default() });
+        st.add(Entry { text: "un".into(), hash: 2, t: now(), ..Default::default() });
+        let touche = |k, modifiers| egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers };
+        let essai = |a: &mut App, e: egui::Event| {
+            a.out = Out::default();
+            images(&ctx, a, vec![e]);
+            a.out.coller
+        };
+        essai(&mut a, egui::Event::PointerGone);
+        assert!(essai(&mut a, touche(Key::Enter, Modifiers::NONE)), "Entrée colle");
+        assert!(essai(&mut a, touche(Key::Num1, Modifiers::ALT)), "Alt+1 colle");
+        assert!(!essai(&mut a, egui::Event::Copy), "Ctrl+C copie seulement");
+        a.sel = a.results.iter().position(|i| *i == secret).unwrap();
+        assert!(!essai(&mut a, touche(Key::Enter, Modifiers::NONE)), "secret masqué");
+        a.sel = a.results.iter().position(|i| *i == secret).unwrap();
+        essai(&mut a, touche(Key::R, Modifiers::COMMAND));
+        assert!(essai(&mut a, touche(Key::Enter, Modifiers::NONE)), "secret révélé");
+        a.s.coller_direct = false;
+        assert!(!essai(&mut a, touche(Key::Enter, Modifiers::NONE)), "réglage : copier seulement");
+    }
+
     /// L'aperçu de la capture suit les retouches : chaque changement donne une texture neuve.
     #[test]
     fn texture_de_l_editeur_neuve() {
@@ -1519,10 +1594,10 @@ mod tests_v2 {
     }
 
     /// Un thème importé passe avant le brun et les coins de Clip, et remplace un fond « Image » sans image.
-    /// Thème d'essai : `C:\Dev\maquettes\socle-072\Socle` (copié, jamais modifié) ; ignoré s'il manque.
+    /// Thème d'essai : `maquettes\socle-072\Socle` (copié, jamais modifié) ; ignoré s'il manque.
     #[test]
     fn theme_importe_prime_sur_clip() {
-        let src = std::path::Path::new(r"C:\Dev\maquettes\socle-072\Socle\themes\Essai.json");
+        let src = &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(r"..\maquettes\socle-072\Socle\themes\Essai.json");
         if !src.exists() {
             return;
         }

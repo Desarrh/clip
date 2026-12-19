@@ -1,10 +1,10 @@
-# Mémoire — stack technique (v0.5.1)
+# Clip — stack technique (v0.13.0)
 
 ## 1. But et direction
 Presse-papiers à mémoire longue + capture d'écran, avec OCR local. Remplace Win+V (sans le désactiver) et l'outil Capture. Tout reste local et chiffré.
 
 ## 2. Stack
-Rust 2024 (rustc 1.99), egui 0.37 + winit 0.30 + softbuffer + `hdrshot-egui-backend` (rendu CPU, comme l'Explorateur et Vigie), `socle` v0.7.4 (ui, settings, crash, instance, testmode, i18n, habillage), `windows-sys` 0.61 (presse-papiers, raccourcis, zone de notification, GDI, DPAPI, registre), `windows` 0.62 (WinRT `Windows.Media.Ocr`), `chacha20poly1305` 0.10, `chrono` 0.4, `image` (PNG).
+Rust 2024 (rustc 1.99), egui 0.37 + winit 0.30 + softbuffer + `hdrshot-egui-backend` (rendu CPU, comme l'Explorateur et Vigie), `socle` v0.7.5 (ui, settings, crash, instance, testmode, i18n, habillage), `windows-sys` 0.61 (presse-papiers, raccourcis, zone de notification, GDI, DPAPI, registre), `windows` 0.62 (WinRT `Windows.Media.Ocr`), `chacha20poly1305` 0.10, `chrono` 0.4, `image` (PNG).
 
 ## 3. Architecture
 | Fichier | Rôle |
@@ -23,6 +23,7 @@ Rust 2024 (rustc 1.99), egui 0.37 + winit 0.30 + softbuffer + `hdrshot-egui-back
 | `qr.rs` | lecture des QR codes (crate `rqrr`, sans `image`), classement lien / Wi-Fi / otpauth (secrets) / texte, seules les adresses http(s) s'ouvrent |
 | `app/snip.rs` | interface des snippets et fenêtre des QR codes lus |
 | `capture.rs` | image figée du bureau virtuel (BitBlt), overlay GDI de sélection (zone, fenêtre, écran) |
+| `coller.rs` | collage direct : dernière fenêtre au premier plan qui n'est pas à nous (notée par la veille), niveau d'intégrité vérifié (appli en administrateur = refus annoncé), touches relâchées attendues, `SetForegroundWindow` puis `SendInput` Ctrl+V ; jamais en mode test |
 | `drag.rs` | glisser-déposer OLE : objet de données du shell (`SHCreateDataObject`) avec CF_UNICODETEXT et CF_HDROP, `SHDoDragDrop` |
 | `annotate.rs` | flèche, cadre, flou (pixellisation) |
 | `ocr.rs` | `Windows.Media.Ocr`, fr + en, tuiles si l'image dépasse la taille maximale |
@@ -32,7 +33,7 @@ Rust 2024 (rustc 1.99), egui 0.37 + winit 0.30 + softbuffer + `hdrshot-egui-back
 Threads : interface, veille (messages Win32), OCR (`THREAD_MODE_BACKGROUND_BEGIN`), capture (un par capture), chargement d'aperçu (ponctuel).
 
 ## 4. Direction artistique
-Mise en page « Fil » (maquette A, `C:\Dev\maquettes\memoire\`), **mêmes mesures que son code** (`socle/examples/maquettes.rs`, `memoire_fil` : marge 40, titre 34, recherche 48 de haut rayon 14, filtres en pastilles 30 rayon 15, cartes rayon 14 écart 14 avec ombre noire, numéro Alt+n en pastille, capture en pilule ; vérifié au pixel sur la maquette à l'échelle 1,25), textes réduits au nécessaire (icône + infobulle), tons beiges de la maquette B, d'abord allégée à la demande de l'utilisateur (pas de halo, pas d'ombre colorée, pas de pastilles partout, verre seulement là où il structure) :
+Mise en page « Fil » (maquette A, `..\maquettes\memoire\`), **mêmes mesures que son code** (`socle/examples/maquettes.rs`, `memoire_fil` : marge 40, titre 34, recherche 48 de haut rayon 14, filtres en pastilles 30 rayon 15, cartes rayon 14 écart 14 avec ombre noire, numéro Alt+n en pastille, capture en pilule ; vérifié au pixel sur la maquette à l'échelle 1,25), textes réduits au nécessaire (icône + infobulle), tons beiges de la maquette B, d'abord allégée à la demande de l'utilisateur (pas de halo, pas d'ombre colorée, pas de pastilles partout, verre seulement là où il structure) :
 - grand titre « Mémoire » en Segoe UI Black (`theme::install_display`), gras Segoe UI Bold pour les libellés ; compteur réel (« 25 entrées · chiffrées sur ce PC ») ; bouton Capture, seul aplat d'accent de l'en-tête ;
 - recherche pleine largeur ; filtres en onglets texte soulignés, avec leur nombre ; jour affiché (« Aujourd'hui · vendredi 11 décembre ») avec ‹ › et les jours récents cliquables (nombre d'entrées) ;
 - cartes par genre en colonnes (hauteur selon le contenu : image 196, JSON 132, lien 116, texte long 120, sinon 88), aplat net + liseré fin, rayon 8, soulèvement de 2 px au survol, numéro Alt+1…9 en simple chiffre ;
@@ -49,10 +50,11 @@ Icônes `socle::icons`, annotations en rouge `#E53B3B`, cadre de sélection `#6F
 - Réglages : `%APPDATA%\Memoire\settings.json`. Ils couvrent les raccourcis, `laisser_raccourci` (les exe pour lesquels Alt+V est laissé à l'app), `apps_exclues`, la rétention (183 jours pour le texte, 92 pour les images, 2048 Mo), `demarrage_windows`, `effacer_secrets_30s`, `ocr`, `fermer_apres_copie` (faux : la fenêtre reste ouverte après une copie) et `langue` (`fr`, `en`, ou vide = langue de Windows ; aussi dans Ctrl+K).
 - Démarrage avec Windows : la valeur `Memoire` dans `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, qui lance `"<exe>" --demarrage`.
 - Ressource de version `MemoireCli = "stats-semaine"`, que Bilan peut lire avant d'appeler l'exe.
-- En mode test (`SOCLE_TEST=1`), l'app ne pose ni veille du presse-papiers, ni raccourcis, ni icône, ni entrée dans le registre, et ne fait pas de capture.
+- `cacher_partages` (vrai par défaut) : `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` sur la fenêtre ; bascule aussi dans le menu de l'icône, visible à distance (Parsec, AnyDesk… ne montrent plus la fenêtre de Clip quand c'est actif). Pas posé en mode test, sauf `MEMOIRE_CACHER=1`.
+- En mode test (`SOCLE_TEST=1`), l'app ne touche pas au presse-papiers (`clip::write` ne fait rien), ne pose ni veille du presse-papiers, ni raccourcis, ni icône, ni entrée dans le registre, et ne fait pas de capture.
 
 ## 6. Fonctionnalités
-L'historique s'ouvre avec Alt+V, ou avec le raccourci de secours si Alt+V est pris. On y trouve les filtres Tout, Texte, Liens, Images, Fichiers et Épinglés, la recherche floue et les touches ↑↓, Entrée (copie, toast « Copié », la fenêtre reste ouverte), Alt+1…9 (copier la n-ième ligne), Ctrl+clic / Maj+clic (multi-sélection : textes fusionnés, ou fichiers), Ctrl+P, Suppr, Ctrl+R (révéler un secret), Ctrl+Maj+C (texte d'une image), Ctrl+E (afficher dans l'explorateur), Ctrl+T (premier plan), Ctrl+K et F1. Glisser une ligne vers une app : texte, chemin(s) de fichier, ou image en PNG. La fenêtre se ferme avec Échap, le raccourci ou l'icône (qui la ramène devant si elle est restée derrière d'autres fenêtres) ; elle reste ouverte quand on clique ailleurs, sauf avec l'option « Fermer en perdant le focus » (`fermer_perte_focus`, faux par défaut ; Réglages et Ctrl+K), jamais au premier plan.
+L'historique s'ouvre avec Alt+V, ou avec le raccourci de secours si Alt+V est pris. On y trouve les filtres Tout, Texte, Liens, Images, Fichiers et Épinglés, la recherche floue et les touches ↑↓, Entrée (colle dans la fenêtre d'avant puis cache Clip ; copie seulement si `coller_direct` est faux ou si le secret est masqué), Ctrl+C (copie), Alt+1…9 (comme Entrée, n-ième ligne), Ctrl+clic / Maj+clic (multi-sélection : textes fusionnés, ou fichiers), Ctrl+P, Suppr, Ctrl+R (révéler un secret), Ctrl+Maj+C (texte d'une image), Ctrl+E (afficher dans l'explorateur), Ctrl+T (premier plan), Ctrl+K et F1. Glisser une ligne vers une app : texte, chemin(s) de fichier, ou image en PNG. La fenêtre se ferme avec Échap, le raccourci ou l'icône (qui la ramène devant si elle est restée derrière d'autres fenêtres) ; elle reste ouverte quand on clique ailleurs, sauf avec l'option « Fermer en perdant le focus » (`fermer_perte_focus`, faux par défaut ; Réglages et Ctrl+K), jamais au premier plan.
 Vue par défaut : les entrées **du jour** (dernière utilisation), en cartes. ← → (recherche vide) ou Alt+← → changent de jour, les jours récents se cliquent ; la recherche porte sur **tout l'historique** et regroupe les résultats par jour ; « Épinglés » montre les épingles de tous les jours. Espace, Maj+Entrée ou l'icône d'une carte ouvrent l'**aperçu en grand** (texte complet, ou image + texte reconnu ; Copier, Copier en…, Annoter, Épingler, Révéler, Copier le texte, explorateur, premier plan, supprimer ; ↑↓ passe à l'entrée voisine, Échap ferme). Annoter ouvre une image de l'historique dans l'éditeur de capture (le résultat est une nouvelle entrée).
 Les images ont une miniature (cache chiffré `img*.t.bin`, 360 px) dans leur carte. Les aperçus au survol de la v0.3 sont remplacés par les cartes et l'aperçu en grand.
 Réglages (roue de l'en-tête, ou Ctrl+K) : Apparence : onglet commun du socle (fond uni, image, dossier, fond d'écran Windows, Spotlight ; flou, opacité du verre jusqu'à 0 %, accent, animations), puis Fenêtre (fermer en perdant le focus, fermer après une copie) ; thème **Sombre / Clair / Comme Windows** (en premier dans Apparence, et dans Ctrl+K ; « Comme Windows » suit Windows en direct). L'ancien réglage `sombre` (avant 0.4.1) devient une fois `apparence.theme`. Glisser une image sur la fenêtre n'est accepté que pendant qu'Apparence est ouverte (ailleurs, un dépôt pourrait venir d'une carte de Mémoire elle-même, donc d'une image privée), et la fenêtre ne se ferme pas en perdant le focus tant qu'Apparence est ouverte. Fonds préparés en cache dans `%LOCALAPPDATA%\Memoire\fonds` (`MemoireTest` en mode test).
@@ -84,4 +86,4 @@ Bilan : `Memoire.exe --stats-semaine --json [--semaine AAAA-MM-JJ]` → `{"v":1,
 - La détection de la navigation privée se fait sur le titre de la fenêtre.
 
 ## 9. Pistes QoL (à valider)
-Collections, coller automatique (en option), capture vidéo/GIF, recapturer la même zone, et ouvrir une capture dans le lecteur.
+Collections, capture vidéo/GIF, recapturer la même zone, et ouvrir une capture dans le lecteur.

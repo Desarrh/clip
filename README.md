@@ -8,7 +8,8 @@ Part of [Copper](https://github.com/Desarrh/copper), a set of small Windows apps
 
 A long-memory clipboard and screenshot tool for Windows, written in Rust. It is a single portable exe, it runs without admin rights, and everything stays local.
 
-- **Clipboard history kept for months**: text, images and copied files (by path). Fuzzy search covers the text and the text recognised in images. You can pin entries, filter links, multi-select (Ctrl/Shift+click) and copy the lot, and press Alt+1…9 to copy one of the first nine.
+- **Clipboard history kept for months**: text, images and copied files (by path). Fuzzy search covers the text and the text recognised in images. You can pin entries, filter links, multi-select (Ctrl/Shift+click) and copy the lot, and press Alt+1…9 to paste one of the first nine.
+- **Paste where you were**: **Enter** (or Alt+1…9) pastes the item straight into the window you came from; Ctrl+C or a double-click only copies. If that app runs as administrator, Windows blocks the keystroke: Clip says so and the item stays copied. A masked secret is never pasted this way until you reveal it. A setting brings back copy only.
 - **Drag and drop** any entry into another app (Explorer, Discord, a browser…): text as text, images as PNG files, files as their paths. The window stays open after a copy (option to close it), and can be kept on top (Ctrl+T).
 - **Screenshots** with **Ctrl+Shift+S**: drag a region, click a window, or press E for a whole screen. Multi-monitor and DPI aware. You can annotate with an arrow, a box or blur. **Enter** copies, **Ctrl+S** saves a PNG to `Pictures\Captures`.
 - **Local OCR** (`Windows.Media.Ocr`, French and English) runs in the background at low priority on every capture and copied image.
@@ -16,6 +17,7 @@ A long-memory clipboard and screenshot tool for Windows, written in Rust. It is 
 - **Privacy**:
   - Detected secrets (tokens, keys, passwords) are kept masked (••••) until you reveal them. They are excluded from search and stats, and wiped from the Windows clipboard after 30 s.
   - Password managers (`ExcludeClipboardContentFromMonitorProcessing`) and private browsing windows are never recorded.
+  - Clip's windows are left out of screen sharing, recordings and remote control (on by default; turn it off in Settings or from the tray menu if you use your PC through a remote desktop app such as Parsec).
   - Storage is encrypted: the key is protected by DPAPI and each entry is encrypted with ChaCha20-Poly1305.
 - **Alt+V** opens the history (fallback: Ctrl+Shift+V). Win+V and Print Screen are left to Windows.
 - **Today at a glance**: the history opens on today's items, shown as cards by type (link, command, image with its recognized text, hidden secret, JSON, file, text). ← → or the recent-day row go back in time; search covers the whole history and groups results by day. One click on the **eye** of a card (or **Space**) opens it large: the full text, selectable and scrollable, or the image fitted to the window (mouse wheel to zoom, drag to move, double-click to fit again), with Copy, Copy as…, Annotate, Pin. ← → switch to the previous / next item, **Esc** closes.

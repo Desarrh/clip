@@ -118,6 +118,17 @@ impl Drop for Surf {
     }
 }
 
+/// Cache une fenêtre aux partages et enregistrements d'écran (elle reste visible à l'écran).
+/// Sans effet en mode test, sauf `MEMOIRE_CACHER=1` (vérifie que `PrintWindow` la voit encore).
+pub fn cacher_aux_partages(hwnd: isize, oui: bool) {
+    if socle::testmode::enabled() && std::env::var_os("MEMOIRE_CACHER").is_none() { return; }
+    poser_affinite(hwnd, oui);
+}
+
+fn poser_affinite(hwnd: isize, oui: bool) -> bool {
+    unsafe { SetWindowDisplayAffinity(hwnd as HWND, if oui { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) != 0 }
+}
+
 // ---------------------------------------------------------------- grab
 
 /// Image figée du bureau virtuel (BitBlt + CAPTUREBLT depuis le DC écran) + fenêtres visibles
@@ -510,6 +521,22 @@ mod tests {
         assert_eq!(&s.rgba[0..4], &[7, 90, 190, 255]);
         assert!(crop(&f, Rect { l: 100, t: 0, r: 200, b: 10 }).is_none());
         assert!(crop(&f, Rect { l: 0, t: 0, r: 0, b: 10 }).is_none());
+    }
+
+    /// Fenêtre invisible (opacité 0) : le réglage est bien posé par Windows, puis retiré.
+    #[test]
+    fn cachee_aux_partages() {
+        let class = wide("STATIC");
+        unsafe {
+            let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), null(), WS_POPUP, 0, 0, 40, 40, null_mut(), null_mut(), null_mut(), null());
+            socle::testmode::hide(h as isize);
+            let lire = || { let mut a = 9; GetWindowDisplayAffinity(h, &mut a); a };
+            assert!(poser_affinite(h as isize, true));
+            assert_eq!(lire(), WDA_EXCLUDEFROMCAPTURE);
+            assert!(poser_affinite(h as isize, false));
+            assert_eq!(lire(), WDA_NONE);
+            DestroyWindow(h);
+        }
     }
 
     #[test]
