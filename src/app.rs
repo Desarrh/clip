@@ -13,7 +13,9 @@ use chrono::NaiveDate;
 use crate::clip::{self, Data};
 use crate::store::{self, Entry, Kind, Store};
 use crate::{secrets, transform};
-use egui::{Color32, Key, Modifiers, Rect, Vec2, pos2, vec2};
+use egui::{Color32, Rect, Vec2, vec2};
+#[cfg(test)]
+use egui::{Key, Modifiers, pos2};
 use serde::{Deserialize, Serialize};
 use socle::icons::Icon;
 use socle::theme::{self, Habillage, ModeTheme, Palette};
