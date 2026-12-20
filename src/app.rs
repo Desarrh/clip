@@ -1067,7 +1067,7 @@ impl App {
             "explorer" => {
                 if let Some(p) = self.selected().and_then(Self::file_of) {
                     use std::os::windows::process::CommandExt;
-                    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+                    let _ = crate::sans_console("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
                 }
             }
             "premier_plan" => {
@@ -1115,7 +1115,7 @@ impl App {
             "reglages" => {
                 let _ = socle::settings::save(nom_reglages(), &self.s);
                 let p = socle::settings::path(nom_reglages());
-                let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                let _ = crate::sans_console("explorer.exe").arg(p).spawn();
             }
             "demarrage" => {
                 self.s.demarrage_windows = !self.s.demarrage_windows;

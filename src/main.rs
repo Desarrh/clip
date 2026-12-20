@@ -116,6 +116,14 @@ fn data_dir() -> PathBuf {
     socle::paths::cache_dir(app::nom_reglages())
 }
 
+/// Programme lancé sans console : sinon Windows en ouvre une, visible, qui peut prendre le focus.
+pub fn sans_console(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(exe);
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
 /// Thread de fond en priorité basse (OCR, encodage).
 pub fn low_thread_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
@@ -1013,7 +1021,7 @@ mod tests {
         std::fs::create_dir_all(&dossier).unwrap();
         let copie = dossier.join("Clip.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &copie).unwrap();
-        let st = std::process::Command::new(&copie).args(["tests::essai_maj_interne", "--ignored", "--exact", "--nocapture"]).env("CLIP_ESSAI_MAJ", "1").status().unwrap();
+        let st = sans_console(&copie).args(["tests::essai_maj_interne", "--ignored", "--exact", "--nocapture"]).env("CLIP_ESSAI_MAJ", "1").status().unwrap();
         assert!(st.success(), "l'exe n'a pas pu se remplacer");
         eprintln!("DOSSIER={}", dossier.display());
     }
