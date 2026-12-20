@@ -14,8 +14,6 @@ use crate::clip::{self, Data};
 use crate::store::{self, Entry, Kind, Store};
 use crate::{secrets, transform};
 use egui::{Color32, Rect, Vec2, vec2};
-#[cfg(test)]
-use egui::{Key, Modifiers, pos2};
 use serde::{Deserialize, Serialize};
 use socle::icons::Icon;
 use socle::theme::{self, Habillage, ModeTheme, Palette};
@@ -121,6 +119,8 @@ pub struct Out {
     pub hide: bool,
     pub quit: bool,
     pub capture: bool,
+    /// délai avant la capture (le temps d'ouvrir un menu)
+    pub delai: bool,
     /// le presse-papiers est prêt : coller dans la fenêtre d'avant
     pub coller: bool,
     /// images à épingler à l'écran
@@ -170,6 +170,11 @@ pub fn resoudre_nom(cli: bool) -> &'static str {
 const PRIVATE: [&str; 8] = ["inprivate", "navigation privée", "private browsing", "incognito", "(private)", "fenêtre privée", "mode privé", "private window"];
 fn filters() -> [&'static str; 6] {
     [tr!("Tout"), tr!("Texte"), tr!("Liens"), tr!("Images"), tr!("Fichiers"), tr!("Épinglés")]
+}
+
+/// Réglage oui / non dans la liste des commandes : coché s'il est actif.
+fn coche(nom: &str, oui: bool) -> String {
+    if oui { format!("{nom}  ✓") } else { nom.into() }
 }
 
 /// Origine affichée : « Capture » est enregistré tel quel dans l'historique, le reste est un nom d'exe.
@@ -258,6 +263,8 @@ pub struct App {
     pub rapide: Option<rapide::Rapide>,
     /// file de collage : éléments à coller, dans l'ordre (`None` : pas de file)
     file: Option<std::collections::VecDeque<u64>>,
+    /// dernière suppression, encore annulable : les entrées et quand
+    supprimees: Option<(Vec<Entry>, std::time::Instant)>,
     pub hwnd: isize,
     wake: Wake,
     ocr_tx: std::sync::mpsc::Sender<(u64, Option<(Vec<u8>, u32, u32)>)>,
@@ -354,6 +361,7 @@ impl App {
             editor: None,
             rapide: None,
             file: None,
+            supprimees: None,
             hwnd: 0,
             wake,
             ocr_tx,
@@ -733,7 +741,7 @@ impl App {
         if !self.s.coller_direct || masque {
             self.copy_many(ids);
             if self.s.coller_direct && !self.out.hide {
-                self.toast(tr!("Secret copié, pas collé : révélez-le d'abord (Ctrl+R)"), false);
+                self.toast(tr!("Secret copié, pas collé (révéler : Ctrl+R)"), false);
             }
             return;
         }
@@ -781,7 +789,7 @@ impl App {
         let Some(st) = self.store.as_ref() else { return };
         let Some(e) = st.get(id) else { return };
         if e.secret && !self.revealed.contains(&id) {
-            return self.toast(tr!("Secret masqué : révélez-le d'abord (Ctrl+R)"), true);
+            return self.toast(tr!("Secret masqué (révéler : Ctrl+R)"), true);
         }
         match e.kind {
             Kind::Image => match st.load_image(id) {
@@ -799,6 +807,39 @@ impl App {
     pub fn bord_vignette(&self) -> [u8; 3] {
         let c = self.opaque.border;
         [c.r(), c.g(), c.b()]
+    }
+
+    /// Supprime des entrées ; les images restent sur le disque tant qu'on peut annuler.
+    fn supprimer(&mut self, ids: &[u64]) {
+        self.oublier_supprimees();
+        let Some(st) = self.store.as_mut() else { return };
+        let v: Vec<Entry> = ids.iter().filter_map(|i| st.retirer(*i)).collect();
+        if !v.is_empty() {
+            self.supprimees = Some((v, std::time::Instant::now()));
+        }
+    }
+
+    fn annuler_suppression(&mut self) {
+        if let (Some((v, _)), Some(st)) = (self.supprimees.take(), self.store.as_mut()) {
+            v.into_iter().for_each(|e| st.remettre(e));
+        }
+    }
+
+    /// Suppression définitive : délai écoulé, fenêtre cachée, autre suppression ou appli quittée.
+    pub fn oublier_supprimees(&mut self) {
+        if let (Some((v, _)), Some(st)) = (self.supprimees.take(), self.store.as_ref()) {
+            v.iter().for_each(|e| st.effacer_image(e));
+        }
+    }
+
+    /// Met l'historique en pause ou le reprend ; l'icône près de l'horloge suit.
+    pub fn pause(&mut self) {
+        self.paused = !self.paused;
+        crate::watch::en_pause(self.paused);
+    }
+
+    fn etat_change(&mut self, oui: bool) {
+        self.toast(if oui { tr!("Activé") } else { tr!("Désactivé") }, false);
     }
 
     /// Pose ou retire la protection contre les partages d'écran selon le réglage.
@@ -919,37 +960,42 @@ impl App {
         let e = self.selected();
         let text = e.is_some_and(|e| e.kind == Kind::Text);
         let mut v = vec![
-            Command::new("coller", if self.s.coller_direct { tr!("Coller l'entrée (copier : Ctrl+C)") } else { tr!("Copier l'entrée") }).group(tr!("Entrée")).keys("Entrée").icon(Icon::Copy).enabled(e.is_some()),
-            Command::new("epingler", tr!("Épingler / désépingler")).group(tr!("Entrée")).keys("Ctrl+P").icon(Icon::Pin).enabled(e.is_some()),
-            Command::new("supprimer", tr!("Supprimer l'entrée")).group(tr!("Entrée")).keys("Suppr").icon(Icon::Trash).enabled(e.is_some()),
-            Command::new("reveler", tr!("Révéler le secret")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.secret)),
-            Command::new("ocr", tr!("Copier le texte de l'image")).group(tr!("Entrée")).keys("Ctrl+Maj+C").icon(Icon::TextFile).enabled(e.is_some_and(|e| e.kind == Kind::Image && !e.text.trim().is_empty())),
-            Command::new("explorer", tr!("Afficher dans l'explorateur")).group(tr!("Entrée")).keys("Ctrl+E").icon(Icon::Folder).enabled(e.is_some_and(|e| Self::file_of(e).is_some())),
-            Command::new("file", if self.file.is_some() { tr!("Arrêter la file de collage") } else { tr!("File de collage : copier plusieurs choses, les coller une à une") }).group("Clip").keys("Ctrl+Q").icon(Icon::ListView),
+            Command::new("coller", if self.s.coller_direct { tr!("Coller") } else { tr!("Copier") }).group(tr!("Entrée")).keys("Entrée").icon(Icon::Copy).enabled(e.is_some()),
+            Command::new("copier", tr!("Copier")).group(tr!("Entrée")).keys("Ctrl+C").icon(Icon::Copy).enabled(e.is_some()),
+            Command::new("epingler", tr!("Épingler")).group(tr!("Entrée")).keys("Ctrl+P").icon(Icon::Pin).enabled(e.is_some()),
+            Command::new("supprimer", tr!("Supprimer")).group(tr!("Entrée")).keys("Suppr").icon(Icon::Trash).enabled(e.is_some()),
+            Command::new("reveler", tr!("Révéler")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.secret)),
+            Command::new("ocr", tr!("Copier le texte")).group(tr!("Entrée")).keys("Ctrl+Maj+C").icon(Icon::TextFile).enabled(e.is_some_and(|e| e.kind == Kind::Image && !e.text.trim().is_empty())),
+            Command::new("explorer", tr!("Ouvrir le dossier")).group(tr!("Entrée")).keys("Ctrl+E").icon(Icon::Folder).enabled(e.is_some_and(|e| Self::file_of(e).is_some())),
+            Command::new("file", coche(tr!("File de collage"), self.file.is_some())).group("Clip").keys("Ctrl+Q").icon(Icon::ListView),
             Command::new("epingler_ecran", tr!("Épingler à l'écran")).group(tr!("Entrée")).keys("Ctrl+Maj+P").icon(Icon::Mini).enabled(e.is_some()),
-            Command::new("fermer_vignettes", tr!("Fermer les vignettes épinglées à l'écran")).group("Clip").icon(Icon::Mini),
+            Command::new("fermer_vignettes", tr!("Fermer les vignettes")).group("Clip").icon(Icon::Mini),
             Command::new("snippets", tr!("Snippets")).group("Clip").keys("Ctrl+J").icon(Icon::Star),
-            Command::new("snippet_depuis", tr!("Enregistrer comme snippet")).group(tr!("Entrée")).icon(Icon::Star).enabled(e.is_some_and(|e| e.kind == Kind::Text && !e.secret)),
-            Command::new("qr", tr!("Lire le QR code de l'image")).group(tr!("Entrée")).icon(Icon::Search).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
+            Command::new("snippet_depuis", tr!("Créer un snippet")).group(tr!("Entrée")).icon(Icon::Star).enabled(e.is_some_and(|e| e.kind == Kind::Text && !e.secret)),
+            Command::new("qr", tr!("Lire le QR code")).group(tr!("Entrée")).icon(Icon::Search).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
             Command::new("tableaux", tr!("Tableaux blancs")).group("Clip").keys("Ctrl+B").icon(Icon::Grid),
-            Command::new("agrandir", tr!("Ouvrir l'entrée en grand")).group(tr!("Entrée")).keys(tr!("Espace")).icon(Icon::Eye).enabled(e.is_some()),
-            Command::new("annoter", tr!("Annoter l'image")).group(tr!("Entrée")).icon(Icon::Edit).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
+            Command::new("agrandir", tr!("Aperçu")).group(tr!("Entrée")).keys(tr!("Espace")).icon(Icon::Eye).enabled(e.is_some()),
+            Command::new("annoter", tr!("Annoter")).group(tr!("Entrée")).icon(Icon::Edit).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
             Command::new("jour_avant", tr!("Jour précédent")).group(tr!("Jours")).keys("Alt+←").icon(Icon::ChevronLeft),
             Command::new("jour_apres", tr!("Jour suivant")).group(tr!("Jours")).keys("Alt+→").icon(Icon::ChevronRight),
-            Command::new("aujourdhui", tr!("Revenir à aujourd'hui")).group(tr!("Jours")).icon(Icon::Clock),
-            Command::new("premier_plan", if self.on_top { tr!("Ne plus garder au premier plan") } else { tr!("Garder la fenêtre au premier plan") }).group(tr!("Fenêtre")).keys("Ctrl+T").icon(Icon::Pin),
-            Command::new("fermer_copie", if self.s.fermer_apres_copie { tr!("Garder la fenêtre ouverte après une copie") } else { tr!("Fermer la fenêtre après une copie") }).group("Clip").icon(Icon::Settings),
-            Command::new("fermer_focus", if self.s.fermer_perte_focus { tr!("Ne plus fermer en perdant le focus") } else { tr!("Fermer en perdant le focus") }).group("Clip").icon(Icon::Settings),
+            Command::new("aujourdhui", tr!("Aujourd'hui")).group(tr!("Jours")).icon(Icon::Clock),
+            Command::new("premier_plan", coche(tr!("Premier plan"), self.on_top)).group(tr!("Fenêtre")).keys("Ctrl+T").icon(Icon::Pin),
+            Command::new("fermer_copie", coche(tr!("Fermer après copie"), self.s.fermer_apres_copie)).group("Clip").icon(Icon::Settings),
+            Command::new("fermer_focus", coche(tr!("Fermer au clic ailleurs"), self.s.fermer_perte_focus)).group("Clip").icon(Icon::Settings),
             Command::new("reglages_fenetre", tr!("Réglages")).group("Clip").icon(Icon::Settings),
-            Command::new("capture", tr!("Nouvelle capture")).group(tr!("Capture")).keys(self.s.raccourci_capture.clone()).icon(Icon::Camera),
-            Command::new("pause", if self.paused { tr!("Reprendre l'enregistrement") } else { tr!("Mettre l'enregistrement en pause") }).group("Clip").icon(Icon::Pause),
-            Command::new("theme", tr!("Basculer clair / sombre")).group("Clip").icon(if self.pal.dark { Icon::Sun } else { Icon::Moon }),
-            Command::new("reglages", tr!("Ouvrir le fichier de réglages")).group("Clip").icon(Icon::Settings),
-            Command::new("demarrage", if self.s.demarrage_windows { tr!("Ne plus démarrer avec Windows") } else { tr!("Démarrer avec Windows") }).group("Clip").icon(Icon::Power),
+            Command::new("capture", tr!("Capture")).group(tr!("Capture")).keys(self.s.raccourci_capture.clone()).icon(Icon::Camera),
+            Command::new("capture_3s", tr!("Capture dans 3 s")).group(tr!("Capture")).icon(Icon::Clock),
+            Command::new("pause", coche(tr!("Pause"), self.paused)).group("Clip").icon(Icon::Pause),
+            Command::new("theme", tr!("Clair / sombre")).group("Clip").icon(if self.pal.dark { Icon::Sun } else { Icon::Moon }),
+            Command::new("reglages", tr!("Fichier de réglages")).group("Clip").icon(Icon::Settings),
+            Command::new("demarrage", coche(tr!("Démarrer avec Windows"), self.s.demarrage_windows)).group("Clip").icon(Icon::Power),
             Command::new("quitter", tr!("Quitter Clip")).group("Clip").icon(Icon::Close),
         ];
+        if !self.s.coller_direct {
+            v.retain(|c| c.id != "copier"); // Entrée copie déjà : une seule ligne
+        }
         for t in transform::Transform::ALL {
-            v.push(Command::new(format!("tf:{t:?}"), tr!("Copier en : {t}", t = t.label())).group(tr!("Coller transformé")).icon(Icon::Convert).enabled(text));
+            v.push(Command::new(format!("tf:{t:?}"), tr!("Copier en : {t}", t = t.label())).group(tr!("Copier en")).icon(Icon::Convert).enabled(text));
         }
         v.extend(socle::i18n::commands());
         v.extend(self.hab.commandes());
@@ -1027,18 +1073,18 @@ impl App {
             "premier_plan" => {
                 self.on_top = !self.on_top;
                 self.out.topmost = Some(self.on_top);
-                self.toast(if self.on_top { tr!("Au premier plan") } else { tr!("Premier plan désactivé") }, false);
+                self.etat_change(self.on_top);
             }
             "fermer_focus" => {
                 self.s.fermer_perte_focus = !self.s.fermer_perte_focus;
                 self.saver.touch();
-                self.toast(if self.s.fermer_perte_focus { tr!("Se ferme en perdant le focus") } else { tr!("Reste ouverte en perdant le focus") }, false);
+                self.etat_change(self.s.fermer_perte_focus);
             }
             "reglages_fenetre" => self.apparence = true,
             "fermer_copie" => {
                 self.s.fermer_apres_copie = !self.s.fermer_apres_copie;
                 self.saver.touch();
-                self.toast(if self.s.fermer_apres_copie { tr!("La fenêtre se fermera après une copie") } else { tr!("La fenêtre reste ouverte après une copie") }, false);
+                self.etat_change(self.s.fermer_apres_copie);
             }
             "epingler" => {
                 if let (Some(i), Some(st)) = (sel, self.store.as_mut()) {
@@ -1047,11 +1093,7 @@ impl App {
             }
             "supprimer" => {
                 let ids = self.targets();
-                if let Some(st) = self.store.as_mut() {
-                    for i in ids {
-                        st.delete(i);
-                    }
-                }
+                self.supprimer(&ids);
                 self.multi.clear();
             }
             "reveler" => {
@@ -1062,10 +1104,8 @@ impl App {
                 }
             }
             "capture" => self.out.capture = true,
-            "pause" => {
-                self.paused = !self.paused;
-                self.toast(if self.paused { tr!("Enregistrement en pause") } else { tr!("Enregistrement repris") }, false);
-            }
+            "capture_3s" => (self.out.capture, self.out.delai) = (true, true),
+            "pause" => self.pause(),
             "theme" => {
                 // raccourci : l'inverse du thème affiché (enregistré via `hab.modifie()`)
                 let m = if self.hab.sombre() { ModeTheme::Clair } else { ModeTheme::Sombre };
@@ -1116,6 +1156,10 @@ impl App {
                     self.basculer_file();
                 }
                 "editeur" => self.scene_editeur(),
+                "supprime" => {
+                    self.refresh();
+                    self.run_command("supprimer");
+                }
                 "vignettes" => {
                     self.refresh();
                     let st = self.store.as_ref();
@@ -1329,6 +1373,7 @@ fn spawn_thumbs(dir: &std::path::Path, wake: Wake) -> std::sync::mpsc::Sender<u6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::pos2;
 
     /// Bug de la v0.1.0 : les lignes de l'historique se plaçaient côte à côte (mise en page horizontale
     /// héritée) : on ne voyait qu'une entrée, chaque copie semblait remplacer la précédente.
@@ -1359,6 +1404,7 @@ mod tests {
 mod tests_v2 {
     use super::*;
     use crate::annotate::Tool;
+    use egui::{Key, Modifiers, pos2};
 
     fn images(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) {
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 620.0))), events, ..Default::default() };
@@ -1542,6 +1588,38 @@ mod tests_v2 {
         assert!(!a.out.coller && !a.rapide.as_ref().unwrap().fermer);
         image(&mut a, vec![Frappe::Touche(Key::Escape)]);
         assert!(a.rapide.as_ref().unwrap().fermer);
+    }
+
+    /// Suppr puis Ctrl+Z : l'entrée revient à sa place, son image aussi ; passé le délai, l'image est
+    /// effacée du disque.
+    #[test]
+    fn suppression_annulee() {
+        let (ctx, mut a) = app("annuler-suppr");
+        let rd = store::ImageReader::new(&a.dir).unwrap();
+        let st = a.store.as_mut().unwrap();
+        st.add(Entry { text: "un".into(), hash: 1, t: now() - 20, ..Default::default() });
+        let (im, _) = st.add(Entry { kind: Kind::Image, w: 2, h: 2, hash: 2, t: now() - 10, ocr_done: true, ..Default::default() });
+        st.add(Entry { text: "trois".into(), hash: 3, t: now(), ..Default::default() });
+        rd.save(im, &[9u8; 16], 2, 2).unwrap();
+        images(&ctx, &mut a, vec![]);
+        let touche = |k, modifiers| vec![egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers }];
+        let ids = |a: &App| a.store.as_ref().unwrap().entries.iter().map(|e| e.id).collect::<Vec<_>>();
+        let avant = ids(&a);
+        a.sel = 1;
+        images(&ctx, &mut a, touche(Key::Delete, Modifiers::NONE));
+        assert_eq!(ids(&a).len(), 2);
+        images(&ctx, &mut a, touche(Key::Z, Modifiers::COMMAND));
+        assert_eq!(ids(&a), avant, "revenue à sa place");
+        assert!(rd.load(im).is_ok());
+        a.sel = 1;
+        images(&ctx, &mut a, touche(Key::Delete, Modifiers::NONE));
+        a.supprimees.as_mut().unwrap().1 -= std::time::Duration::from_secs(11);
+        images(&ctx, &mut a, vec![]);
+        assert!(a.supprimees.is_none() && rd.load(im).is_err(), "délai passé : effacée");
+        // relu du disque : toujours supprimée
+        let dir = a.dir.clone();
+        drop(a);
+        assert_eq!(Store::open(&dir).unwrap().entries.len(), 2);
     }
 
     /// Image en grand : ajustée au départ, la molette zoome vers le pointeur, le double-clic revient.

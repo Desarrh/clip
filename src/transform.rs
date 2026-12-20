@@ -99,7 +99,7 @@ fn trim(s: &str) -> String {
 fn json(s: &str, joli: bool) -> Result<String, String> {
     let t = s.trim();
     if !t.starts_with('{') && !t.starts_with('[') {
-        return Err(tr!("Ce n'est pas du JSON : il doit commencer par « { » ou « [ ».").into());
+        return Err(tr!("JSON invalide").into());
     }
     let nl = |o: &mut String, d: usize| {
         if joli {
@@ -113,7 +113,7 @@ fn json(s: &str, joli: bool) -> Result<String, String> {
     let mut fini = false;
     while let Some(c) = it.next() {
         if fini && !c.is_whitespace() {
-            return Err(tr!("Du texte suit la fin du JSON.").into());
+            return Err(tr!("Texte après le JSON").into());
         }
         match c {
             '"' => {
@@ -132,7 +132,7 @@ fn json(s: &str, joli: bool) -> Result<String, String> {
                     }
                 }
                 if !clos {
-                    return Err(tr!("Chaîne de caractères non terminée : il manque un guillemet fermant.").into());
+                    return Err(tr!("Guillemet manquant").into());
                 }
             }
             '{' | '[' => {
@@ -152,7 +152,7 @@ fn json(s: &str, joli: bool) -> Result<String, String> {
             }
             '}' | ']' => {
                 if pile.pop() != Some(c) {
-                    return Err(tr!("« {c} » inattendu : accolades ou crochets déséquilibrés.", c = c));
+                    return Err(tr!("« {c} » inattendu", c = c));
                 }
                 nl(&mut o, pile.len());
                 o.push(c);
@@ -168,7 +168,7 @@ fn json(s: &str, joli: bool) -> Result<String, String> {
         }
     }
     match pile.last() {
-        Some(f) => Err(tr!("JSON incomplet : il manque « {f} » avant la fin.", f = f)),
+        Some(f) => Err(tr!("« {f} » manquant", f = f)),
         None => Ok(o),
     }
 }
@@ -196,10 +196,10 @@ mod tests {
 
     #[test]
     fn json_erreurs() {
-        assert!(apply(JsonPretty, "bonjour").unwrap_err().contains("commencer"));
+        assert!(apply(JsonPretty, "bonjour").unwrap_err().contains("invalide"));
         assert!(apply(JsonPretty, "{\"a\": [1, 2}").is_err());
-        assert!(apply(JsonCompact, "{\"a\": 1").unwrap_err().contains("manque"));
-        assert!(apply(JsonPretty, "{\"a\": \"x}").unwrap_err().contains("guillemet"));
+        assert!(apply(JsonCompact, "{\"a\": 1").unwrap_err().contains("manquant"));
+        assert!(apply(JsonPretty, "{\"a\": \"x}").unwrap_err().contains("Guillemet"));
         assert!(apply(JsonPretty, "{} x").is_err());
     }
 

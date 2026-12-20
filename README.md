@@ -8,13 +8,13 @@ Part of [Copper](https://github.com/Desarrh/copper), a set of small Windows apps
 
 A long-memory clipboard and screenshot tool for Windows, written in Rust. It is a single portable exe, it runs without admin rights, and everything stays local.
 
-- **Clipboard history kept for months**: text, images and copied files (by path). Fuzzy search covers the text and the text recognised in images. You can pin entries, filter links, multi-select (Ctrl/Shift+click) and copy the lot, and press Alt+1…9 to paste one of the first nine.
+- **Clipboard history kept for months**: text, images and copied files (by path). Fuzzy search covers the text and the text recognised in images. A deleted entry can be brought back for 10 seconds (Ctrl+Z). You can pin entries, filter links, multi-select (Ctrl/Shift+click) and copy the lot, and press Alt+1…9 to paste one of the first nine.
 - **Paste where you were**: **Enter** (or Alt+1…9) pastes the item straight into the window you came from; Ctrl+C or a double-click only copies. If that app runs as administrator, Windows blocks the keystroke: Clip says so and the item stays copied. A masked secret is never pasted this way until you reveal it. A setting brings back copy only.
 - **Paste queue** (Ctrl+Q): copy several things in a row, then paste them one by one, in order, with Ctrl+Alt+V.
 - **Quick window** (Alt+Shift+V): a small list over the app you are in, which keeps its focus. Type to search, Enter pastes, Esc closes.
 - **Pin to screen** (Ctrl+Shift+P, or P while annotating): an image or a text stays on top as a small card. Drag to move, mouse wheel to zoom, double-click to close.
 - **Drag and drop** any entry into another app (Explorer, Discord, a browser…): text as text, images as PNG files, files as their paths. The window stays open after a copy (option to close it), and can be kept on top (Ctrl+T).
-- **Screenshots** with **Ctrl+Shift+S**: drag a region, click a window, or press E for a whole screen. Multi-monitor and DPI aware. You can annotate with an arrow, a box, an ellipse, a highlighter, text, step numbers or blur, then pick any mark again (V) to move or delete it. **Enter** copies, **Ctrl+S** saves a PNG to `Pictures\Captures`.
+- **Screenshots** with **Ctrl+Shift+S**: drag a region, click a window, or press E for a whole screen. The clock button takes it 3 seconds later, so you can open a menu first. Multi-monitor and DPI aware. You can annotate with an arrow, a box, an ellipse, a highlighter, text, step numbers or blur, then pick any mark again (V) to move or delete it. **Enter** copies, **Ctrl+S** saves a PNG to `Pictures\Captures`.
 - **Local OCR** (`Windows.Media.Ocr`, French and English) runs in the background at low priority on every capture and copied image.
 - **Paste as** pretty or compact JSON, UPPER/lower/Title case, Windows ↔ Unix paths, trimmed or one-line text. Text copied back from the history is always plain.
 - **Privacy**:

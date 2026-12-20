@@ -61,7 +61,7 @@ fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
         }
     };
     if ok == 0 {
-        return Err(tr!("DPAPI a refusé la clé (autre compte Windows ?)").into());
+        return Err(tr!("Clé refusée (autre compte ?)").into());
     }
     // SAFETY : DPAPI a alloué cbData octets
     let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };

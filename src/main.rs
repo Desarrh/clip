@@ -281,7 +281,7 @@ impl Runner {
             let rang = self.vignettes.len();
             match epingle::Vignette::nouvelle(el, i, a.bord_vignette(), work_area(false), rang, a.s.cacher_partages) {
                 Some(v) => self.vignettes.push(v),
-                None => return self.dire(tr!("Épinglage impossible").into()),
+                None => return self.dire(tr!("Non épinglé").into()),
             }
         }
     }
@@ -328,6 +328,7 @@ impl Runner {
     /// Enregistre et quitte vraiment.
     fn quitter(&mut self) -> ! {
         if let Some(a) = self.app.as_mut() {
+            a.oublier_supprimees();
             a.fin();
         }
         watch::stop();
@@ -391,7 +392,7 @@ impl Runner {
             self.coller(std::time::Duration::ZERO);
         }
         if out.capture {
-            self.start_capture();
+            self.start_capture(out.delai);
         }
         if let (Some(on), Some(g)) = (out.topmost, &self.gfx) {
             g.window.set_window_level(if on { winit::window::WindowLevel::AlwaysOnTop } else { winit::window::WindowLevel::Normal });
@@ -451,6 +452,9 @@ impl Runner {
     }
 
     fn hide(&mut self) {
+        if let Some(a) = self.app.as_mut() {
+            a.oublier_supprimees();
+        }
         if let Some(g) = &self.gfx {
             if !socle::testmode::enabled() {
                 g.window.set_visible(false);
@@ -500,7 +504,8 @@ impl Runner {
     }
 
     /// Capture : on cache la fenêtre, on fige l'écran puis l'overlay de sélection tourne sur son thread.
-    fn start_capture(&mut self) {
+    /// `delai` : 3 s avant de figer l'écran, le temps d'ouvrir un menu.
+    fn start_capture(&mut self, delai: bool) {
         if self.capturing || socle::testmode::enabled() {
             return;
         }
@@ -513,13 +518,12 @@ impl Runner {
         let p = self.proxy.clone();
         std::thread::spawn(move || {
             // laisser à Windows le temps d'effacer notre fenêtre (animation de fermeture comprise)
-            if was_visible {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
+            let ms = if delai { 3000 } else if was_visible { 250 } else { 0 };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
             let shot = match capture::grab() {
                 Ok(f) => capture::select(&f, capture::Mode::Region),
                 Err(e) => {
-                    let _ = p.send_event(UserEvent::Job(app::Job::Info(tr!("Capture impossible : {e}", e = e), true)));
+                    let _ = p.send_event(UserEvent::Job(app::Job::Info(tr!("Capture ratée : {e}", e = e), true)));
                     None
                 }
             };
@@ -725,8 +729,9 @@ impl ApplicationHandler<UserEvent> for Runner {
                 }
                 watch::Event::Capture => {
                     self.fermer_rapide();
-                    self.start_capture()
+                    self.start_capture(false)
                 }
+                watch::Event::Capture3s => self.start_capture(true),
                 watch::Event::Rapide => self.ouvrir_rapide(el),
                 watch::Event::RapideFermer => self.fermer_rapide(),
                 watch::Event::RapideFocus => {
@@ -755,7 +760,10 @@ impl ApplicationHandler<UserEvent> for Runner {
                 }
                 watch::Event::TogglePause => {
                     if let Some(a) = self.app.as_mut() {
-                        a.paused = !a.paused;
+                        a.pause();
+                    }
+                    if let (true, Some(g)) = (self.visible, &self.gfx) {
+                        g.window.request_redraw();
                     }
                 }
                 watch::Event::ToggleCache => {

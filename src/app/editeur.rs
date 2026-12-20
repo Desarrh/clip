@@ -189,8 +189,8 @@ impl App {
                 epingle |= icons::button(ui, Icon::Mini, 32.0, Look::tool(&pal), tr!("Épingler à l'écran (P)")).clicked();
                 ui.add_space(8.0);
                 copy |= icons::button(ui, Icon::Copy, 32.0, Look::tool(&pal), tr!("Copier (Entrée)")).clicked();
-                save |= icons::button(ui, Icon::Save, 32.0, Look::tool(&pal), tr!("Enregistrer en PNG et copier (Ctrl+S)")).clicked();
-                close |= icons::button(ui, Icon::Close, 32.0, Look::tool(&pal), tr!("Fermer sans garder (Échap)")).clicked();
+                save |= icons::button(ui, Icon::Save, 32.0, Look::tool(&pal), tr!("Enregistrer (Ctrl+S)")).clicked();
+                close |= icons::button(ui, Icon::Close, 32.0, Look::tool(&pal), tr!("Jeter (Échap)")).clicked();
                 ui.label(egui::RichText::new(format!("{} × {}", ed.w, ed.h)).size(taille::META).color(pal.muted));
             });
             ui.add_space(6.0);
@@ -360,7 +360,7 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 match image::save_buffer(&p, &rgba2, w, h, image::ColorType::Rgba8) {
                     Ok(()) => wake(Job::Info(tr!("Enregistrée : {p}", p = p.display()), false)),
-                    Err(e) => wake(Job::Info(tr!("Enregistrement impossible : {e}", e = e), true)),
+                    Err(e) => wake(Job::Info(tr!("Non enregistrée : {e}", e = e), true)),
                 }
             });
         }

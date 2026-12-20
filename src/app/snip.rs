@@ -179,10 +179,10 @@ impl App {
             nouveau |= rn.clicked();
             xr = bn.left() - 10.0;
             if sn.a_importer > 0 {
-                let lab = tr!("Importer ceux du Lanceur ({n})", n = sn.a_importer);
+                let lab = tr!("Importer ({n})", n = sn.a_importer);
                 let g = ui.painter().layout_no_wrap(lab, f(13.0), p.text);
                 let bi = Rect::from_min_size(pos2(xr - g.size().x - 28.0, cy - 19.0), vec2(g.size().x + 28.0, 38.0));
-                let ri = ui.interact(bi, Id::unique("snip-importer"), Sense::click()).on_hover_text(tr!("Copie ses snippets ici, sans rien supprimer chez lui"));
+                let ri = ui.interact(bi, Id::unique("snip-importer"), Sense::click()).on_hover_text(tr!("Depuis Launcher"));
                 ui.painter().rect(bi, cr(19.0), Color32::TRANSPARENT, Stroke::new(1.0, p.border), StrokeKind::Inside);
                 anim::fond(ui, bi, &ri, false, p.hover_bg, p.hover_bg, cr(19.0));
                 ui.painter().galley(pos2(bi.left() + 14.0, cy - g.size().y / 2.0), g, p.text);
@@ -190,14 +190,14 @@ impl App {
                 xr = bi.left() - 10.0;
             }
             // recherche
-            let sr = Rect::from_min_max(pos2(t.right() + 24.0, cy - 21.0), pos2((xr).max(t.right() + 200.0), cy + 21.0));
+            let sr = Rect::from_min_max(pos2(t.right() + 24.0, cy - 21.0), pos2(xr.max(t.right() + 90.0), cy + 21.0));
             ui.painter().rect(sr, cr(14.0), p.surface, Stroke::new(1.0, p.border), StrokeKind::Inside);
             icone(ui, pos2(sr.left() + 22.0, cy), 16.0, Icon::Search, p.accent);
             let mut enfant = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sr.left() + 42.0, sr.top()), pos2(sr.right() - 12.0, sr.bottom()))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            enfant.add(egui::TextEdit::singleline(&mut sn.recherche).id(Id::unique("snip-recherche")).hint_text(tr!("Chercher un snippet")).frame(egui::Frame::NONE).desired_width(sr.width() - 60.0).margin(egui::Margin::ZERO).font(f(15.0)).text_color(p.text));
+            enfant.add(egui::TextEdit::singleline(&mut sn.recherche).id(Id::unique("snip-recherche")).hint_text(tr!("Chercher")).frame(egui::Frame::NONE).desired_width(sr.width() - 60.0).margin(egui::Margin::ZERO).font(f(15.0)).text_color(p.text));
 
             let haut = s.top() + 76.0;
-            let liste_r = Rect::from_min_max(pos2(s.left() + 12.0, haut), pos2(s.left() + 340.0, s.bottom() - 12.0));
+            let liste_r = Rect::from_min_max(pos2(s.left() + 12.0, haut), pos2(s.left() + (s.width() * 0.38).min(340.0), s.bottom() - 12.0));
             let edit_r = Rect::from_min_max(pos2(liste_r.right() + 10.0, haut), pos2(s.right() - 12.0, s.bottom() - 12.0));
             ui.painter().rect(liste_r, cr(14.0), p.surface, Stroke::new(1.0, p.border), StrokeKind::Inside);
             ui.painter().rect(edit_r, cr(14.0), p.surface, Stroke::new(1.0, p.border), StrokeKind::Inside);
@@ -206,7 +206,7 @@ impl App {
             ui.scope_builder(egui::UiBuilder::new().max_rect(liste_r.shrink(8.0)), |ui| {
                 if ids.is_empty() {
                     ui.add_space(14.0);
-                    ui.label(egui::RichText::new(if sn.liste.is_empty() { tr!("Aucun snippet : créez-en un, ou enregistrez un texte de l'historique.") } else { tr!("Aucun résultat.") }).color(p.muted));
+                    ui.label(egui::RichText::new(if sn.liste.is_empty() { tr!("Aucun") } else { tr!("Aucun") }).color(p.muted));
                 }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("snip-liste").show_rows(ui, 56.0, ids.len(), |ui, plage| {
                     for i in plage {
@@ -235,14 +235,14 @@ impl App {
 
             // ---- éditeur
             let Some(idx) = sn.sel.and_then(|id| sn.liste.iter().position(|x| x.id == id)) else {
-                texte(ui, edit_r.center(), Align2::CENTER_CENTER, tr!("Choisissez un snippet, ou créez-en un"), f(15.0), p.muted);
+                texte(ui, edit_r.center(), Align2::CENTER_CENTER, tr!("Aucun"), f(15.0), p.muted);
                 return;
             };
             let doublon = sn.liste.iter().filter(|x| x.nom.trim().to_lowercase() == sn.liste[idx].nom.trim().to_lowercase()).count() > 1;
             let analyse = snippets::analyser(&sn.liste[idx].texte);
             let mut modifie = false;
-            ui.scope_builder(egui::UiBuilder::new().max_rect(edit_r.shrink(18.0)).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                ui.label(egui::RichText::new(tr!("NOM (utilisé par ;nom dans le Lanceur)")).size(10.5).color(p.muted));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(edit_r.shrink(18.0)).layout(egui::Layout::top_down(egui::Align::Min)), |ui| egui::ScrollArea::vertical().id_salt("snip-editeur").auto_shrink([false, false]).show(ui, |ui| {
+                ui.label(egui::RichText::new(tr!("NOM")).size(10.5).color(p.muted)).on_hover_text(tr!("Launcher : ;nom"));
                 let r = ui.add(egui::TextEdit::singleline(&mut sn.liste[idx].nom).desired_width(f32::INFINITY).font(f(15.0)));
                 if sn.focus_nom {
                     r.request_focus();
@@ -250,20 +250,30 @@ impl App {
                 }
                 modifie |= r.changed();
                 if doublon || sn.liste[idx].nom.trim().is_empty() {
-                    ui.label(egui::RichText::new(if doublon { tr!("Ce nom est déjà pris : le premier sera utilisé.") } else { tr!("Un snippet a besoin d'un nom.") }).color(Color32::from_rgb(229, 59, 59)).size(12.5));
+                    ui.label(egui::RichText::new(if doublon { tr!("Nom déjà pris") } else { tr!("Nom manquant") }).color(Color32::from_rgb(229, 59, 59)).size(12.5));
                 }
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new(tr!("TEXTE")).size(10.5).color(p.muted));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr!("TEXTE")).size(10.5).color(p.muted));
+                    // les variables : en infobulle, pas en bas de page
+                    let aide = [
+                        tr!("Variables : {a}", a = "{date}  {heure}  {demain}  {hier}  {presse-papiers}"),
+                        tr!("Décalage et format : {a}", a = "{date+7j:%d/%m/%Y}"),
+                        tr!("Demandé au collage : {a}", a = "{champ:Nom}  {champ:Nom=x}"),
+                        tr!("Accolades : {a}", a = "{{  }}"),
+                    ];
+                    socle::icons::button(ui, Icon::Help, 22.0, socle::icons::Look::tool(&p), &aide.join("\n"));
+                });
                 egui::ScrollArea::vertical().id_salt("snip-texte").max_height((edit_r.height() * 0.34).max(110.0)).show(ui, |ui| {
                     let r = ui.add(egui::TextEdit::multiline(&mut sn.liste[idx].texte).desired_width(f32::INFINITY).desired_rows(6).font(egui::FontId::monospace(14.0)));
                     modifie |= r.changed();
                 });
                 for inc in &analyse.inconnues {
-                    ui.label(egui::RichText::new(tr!("Variable inconnue, laissée telle quelle : {v}", v = inc)).color(Color32::from_rgb(217, 119, 6)).size(12.5));
+                    ui.label(egui::RichText::new(tr!("Inconnu : {v}", v = inc)).color(Color32::from_rgb(217, 119, 6)).size(12.5));
                 }
                 if !analyse.champs.is_empty() {
                     let noms: Vec<&str> = analyse.champs.iter().map(|c| c.0.as_str()).collect();
-                    ui.label(egui::RichText::new(tr!("Champs demandés au collage : {c}", c = noms.join(", "))).color(p.muted).size(12.5));
+                    ui.label(egui::RichText::new(tr!("Champs : {c}", c = noms.join(", "))).color(p.muted).size(12.5));
                 }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(tr!("APERÇU")).size(10.5).color(p.muted));
@@ -280,7 +290,7 @@ impl App {
                     if ui.add(egui::Button::new(egui::RichText::new(tr!("Copier")).color(p.on_accent).strong()).fill(p.accent).corner_radius(cr(16.0)).min_size(vec2(110.0, 32.0))).clicked() {
                         a_copier = Some(sn.liste[idx].id);
                     }
-                    let lab = if sn.suppr { tr!("Confirmer : supprimer") } else { tr!("Supprimer") };
+                    let lab = if sn.suppr { tr!("Confirmer") } else { tr!("Supprimer") };
                     if ui.add(egui::Button::new(lab).corner_radius(cr(16.0)).min_size(vec2(110.0, 32.0))).clicked() {
                         if sn.suppr {
                             supprimer = Some(sn.liste[idx].id);
@@ -289,11 +299,7 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(10.0);
-                for l in [tr!("Variables : {date}, {heure}, {demain}, {hier}, avec décalage et format : {date+7j:%d/%m/%Y}").to_string(), tr!("{a} : le texte copié en ce moment · {b} ou {c} : demandé au collage", a = "{presse-papiers}", b = "{champ:Nom}", c = "{champ:Nom=x}"), tr!("Une variable inconnue reste telle quelle · {a} et {b} donnent une accolade · double-clic dans la liste : copier", a = "{{", b = "}}")] {
-                    ui.label(egui::RichText::new(l).size(12.0).color(p.muted));
-                }
-            });
+            }));
             if modifie {
                 sn.liste[idx].t = crate::store::now();
                 sn.sale = Some(Instant::now());
@@ -332,7 +338,7 @@ impl App {
             let mut valider = false;
             let m = socle::ui::modal(ctx, "snip-champs", &op, 520.0, 120.0, |ui| {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(tr!("Remplir les champs")).font(egui::FontId::new(20.0, socle::theme::display())).color(op.text));
+                ui.label(egui::RichText::new(tr!("Champs")).font(egui::FontId::new(20.0, socle::theme::display())).color(op.text));
                 ui.add_space(10.0);
                 for (i, (nom, val)) in r.champs.iter_mut().enumerate() {
                     ui.label(egui::RichText::new(nom.as_str()).size(12.5).color(op.muted));
@@ -368,7 +374,7 @@ impl App {
     /// Lit les QR codes d'une image de l'historique, sur un fil de fond.
     pub(super) fn lire_qr_entree(&mut self, id: u64) {
         let (dir, wake) = (self.dir.clone(), self.wake.clone());
-        self.toast(tr!("Lecture du QR code…"), false);
+        self.toast(tr!("Lecture…"), false);
         std::thread::spawn(move || {
             crate::low_thread_priority();
             match crate::store::ImageReader::new(&dir).and_then(|r| r.load(id)) {
@@ -380,7 +386,7 @@ impl App {
 
     pub(super) fn lire_qr_pixels(&mut self, rgba: Vec<u8>, w: u32, h: u32) {
         let wake = self.wake.clone();
-        self.toast(tr!("Lecture du QR code…"), false);
+        self.toast(tr!("Lecture…"), false);
         std::thread::spawn(move || {
             crate::low_thread_priority();
             wake(Job::Qr(qr::lire(&rgba, w, h)));
@@ -389,7 +395,7 @@ impl App {
 
     pub(super) fn qr_trouves(&mut self, t: Vec<qr::Trouve>) {
         if t.is_empty() {
-            self.toast(tr!("Aucun QR code trouvé dans cette image"), false);
+            self.toast(tr!("Aucun QR code"), false);
         } else {
             self.qr = Some(PanneauQr { trouves: t, revele: HashSet::new() });
         }
@@ -414,7 +420,7 @@ impl App {
         let (mut copie, mut ouvre) = (None, None);
         let m = socle::ui::modal(ctx, "qr", &op, 640.0, 70.0, |ui| {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(tr!("{n} QR code lu|{n} QR codes lus", n = pan.trouves.len())).font(egui::FontId::new(22.0, socle::theme::display())).color(op.text));
+            ui.label(egui::RichText::new(tr!("{n} QR code|{n} QR codes", n = pan.trouves.len())).font(egui::FontId::new(22.0, socle::theme::display())).color(op.text));
             ui.add_space(10.0);
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 220.0).auto_shrink([true, true]).show(ui, |ui| {
                 for (i, t) in pan.trouves.iter().enumerate() {
@@ -422,24 +428,23 @@ impl App {
                         ui.set_min_width(ui.available_width());
                         let genre = match t.genre {
                             Genre::Lien => tr!("LIEN"),
-                            Genre::Wifi => tr!("RÉSEAU WI-FI"),
-                            Genre::Otp => tr!("CODE D'AUTHENTIFICATION"),
+                            Genre::Wifi => tr!("WI-FI"),
+                            Genre::Otp => tr!("CODE 2FA"),
                             Genre::Texte => tr!("TEXTE"),
                         };
                         ui.label(egui::RichText::new(genre).size(10.5).color(op.muted));
                         if t.secret() && !pan.revele.contains(&i) {
                             if let Some(n) = qr::ssid(&t.texte).filter(|_| t.genre == Genre::Wifi) {
-                                ui.label(egui::RichText::new(tr!("Réseau : {n}", n = n)).size(16.0).color(op.text));
+                                ui.label(egui::RichText::new(n).size(16.0).color(op.text));
                             }
                             ui.label(egui::RichText::new("••••••••••••").size(16.0).color(op.muted));
-                            ui.label(egui::RichText::new(tr!("Contient un secret (mot de passe ou clé) : masqué.")).size(12.5).color(op.muted));
                         } else {
                             ui.add(egui::Label::new(egui::RichText::new(&t.texte).monospace().size(15.0).color(op.text)).selectable(true).wrap_mode(egui::TextWrapMode::Wrap));
                             if t.genre == Genre::Lien {
                                 let d = crate::cartes::domaine(&t.texte);
-                                ui.label(egui::RichText::new(tr!("Site : {d}", d = d)).size(12.5).color(op.muted));
+                                ui.label(egui::RichText::new(d).size(12.5).color(op.muted));
                                 if d.to_ascii_lowercase().contains("xn--") {
-                                    ui.label(egui::RichText::new(tr!("Attention : adresse en caractères internationaux, vérifiez-la bien.")).size(12.5).color(Color32::from_rgb(217, 119, 6)));
+                                    ui.label(egui::RichText::new(tr!("Adresse suspecte")).size(12.5).color(Color32::from_rgb(217, 119, 6)));
                                 }
                             }
                         }

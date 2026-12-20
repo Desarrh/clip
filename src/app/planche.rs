@@ -238,7 +238,7 @@ impl Planche {
         let (mag, id, t, wake) = (self.mag.clone(), self.id, self.t.clone(), self.wake.clone());
         let ecrire = move || {
             if let Err(e) = mag.enregistrer(id, &t) {
-                wake(Job::Info(tr!("Tableau non enregistré : {e}", e = e), true));
+                wake(Job::Info(tr!("Non enregistré : {e}", e = e), true));
             }
         };
         if maintenant {
@@ -460,7 +460,7 @@ impl App {
 
     /// Export terminé : copie dans le presse-papiers, ou fichier PNG dans le dossier des captures.
     pub(super) fn planche_export(&mut self, r: Option<(Vec<u8>, u32, u32)>, copier: bool, nom: String) {
-        let Some((rgba, w, h)) = r else { return self.toast(tr!("Tableau vide : rien à exporter"), true) };
+        let Some((rgba, w, h)) = r else { return self.toast(tr!("Tableau vide"), true) };
         if copier {
             match crate::clip::write(self.hwnd as _, &Data::Image { rgba, w, h }, false) {
                 Ok(()) => self.toast(tr!("Tableau copié"), false),
@@ -476,7 +476,7 @@ impl App {
             let _ = std::fs::create_dir_all(&dir);
             match image::save_buffer(&p, &rgba, w, h, image::ColorType::Rgba8) {
                 Ok(()) => wake(Job::Info(tr!("Enregistré : {p}", p = p.display()), false)),
-                Err(e) => wake(Job::Info(tr!("Enregistrement impossible : {e}", e = e), true)),
+                Err(e) => wake(Job::Info(tr!("Non enregistrée : {e}", e = e), true)),
             }
         });
     }
@@ -588,7 +588,7 @@ impl App {
             let y1 = s.top() + 12.0;
             let y2 = y1 + 46.0;
             let haut = y2 + 38.0;
-            let tiroir_l = if pl.tiroir { 280.0 } else { 0.0 };
+            let tiroir_l = if pl.tiroir { (s.width() * 0.36).min(280.0) } else { 0.0 };
             let canvas = Rect::from_min_max(pos2(s.left() + 12.0, haut), pos2(s.right() - 12.0 - if pl.tiroir { tiroir_l + 10.0 } else { 0.0 }, s.bottom() - 12.0));
             let tiroir = Rect::from_min_max(pos2(canvas.right() + 10.0, haut), pos2(s.right() - 12.0, s.bottom() - 12.0));
             pl.canvas = canvas;
@@ -628,18 +628,18 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.button(tr!("Nouveau tableau")).clicked() {
+                if ui.button(tr!("Nouveau")).clicked() {
                     nouveau = true;
                     ui.close();
                 }
                 ui.add_space(4.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut pl.nom_edit).desired_width(200.0).hint_text(tr!("Nom du tableau")));
+                let r = ui.add(egui::TextEdit::singleline(&mut pl.nom_edit).desired_width(200.0).hint_text(tr!("Nom")));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     renommer = true;
                     ui.close();
                 }
                 ui.add_space(4.0);
-                if ui.button(if pl.suppr { tr!("Confirmer : supprimer ce tableau") } else { tr!("Supprimer ce tableau") }).clicked() {
+                if ui.button(if pl.suppr { tr!("Confirmer") } else { tr!("Supprimer") }).clicked() {
                     if pl.suppr {
                         supprimer = true;
                         ui.close();
@@ -685,7 +685,7 @@ impl App {
             }
             // à droite : tiroir de l'historique, copier, exporter
             let mut xr = s.right() - 31.0;
-            if rond(ui, pos2(xr, cy), "tiroir", pl.tiroir, tr!("Historique : poser un élément sur le tableau"), &p).clicked() {
+            if rond(ui, pos2(xr, cy), "tiroir", pl.tiroir, tr!("Historique"), &p).clicked() {
                 pl.tiroir = !pl.tiroir;
             }
             icone(ui, pos2(xr, cy), 16.0, Icon::Grid, if pl.tiroir { p.accent } else { p.text });
@@ -696,13 +696,13 @@ impl App {
             }
             icone(ui, pos2(xr, cy), 16.0, Icon::Save, p.text);
             xr -= 42.0;
-            if rond(ui, pos2(xr, cy), "copier", false, tr!("Copier l'image du tableau"), &p).clicked() {
+            if rond(ui, pos2(xr, cy), "copier", false, tr!("Copier"), &p).clicked() {
                 export = Some(true);
             }
             icone(ui, pos2(xr, cy), 16.0, Icon::Copy, p.text);
             if let Some(copier) = export {
                 pl.envoyer(Tache::Exporter { board: pl.id, t: pl.t.clone(), copier, fond: p.surface });
-                self.toast(tr!("Export en cours…"), false);
+                self.toast(tr!("Export…"), false);
             }
 
             // ---- deuxième rangée : couleurs, taille, zoom
@@ -742,13 +742,13 @@ impl App {
             let rs = Rect::from_min_size(pos2(cx, cy2 - 12.0), vec2(150.0, 24.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rs), |ui| {
                 ui.spacing_mut().slider_width = 130.0;
-                ui.add(egui::Slider::new(&mut pl.taille, 1.0..=24.0).show_value(false)).on_hover_text(tr!("Taille du trait, de la gomme et du texte"));
+                ui.add(egui::Slider::new(&mut pl.taille, 1.0..=24.0).show_value(false)).on_hover_text(tr!("Taille"));
             });
             let apercu = pos2(rs.right() + 22.0, cy2);
             ui.painter().circle_filled(apercu, (pl.taille * pl.cam.z.clamp(0.3, 3.0)).clamp(1.0, 13.0) / 2.0 + 0.5, tableau::encre(pl.couleur, p.dark));
             // zoom : un clic ajuste à tout le contenu
             let zt = format!("{} %", (pl.cam.z * 100.0).round());
-            let rz = texte(ui, pos2(canvas.right() - 6.0, cy2), Align2::RIGHT_CENTER, &zt, f(12.5), p.muted).expand2(vec2(8.0, 6.0));
+            let rz = texte(ui, pos2(s.right() - 18.0, cy2), Align2::RIGHT_CENTER, &zt, f(12.5), p.muted).expand2(vec2(8.0, 6.0));
             let rzr = ui.interact(rz, Id::unique("planche-zoom"), Sense::click()).on_hover_text(tr!("Tout voir"));
             if rzr.clicked() {
                 let cible = pl.t.englobant().map(|b| b.expand(30.0));
@@ -945,7 +945,7 @@ impl App {
             let manque = if p.dark { Color32::WHITE.gamma_multiply(0.08) } else { Color32::BLACK.gamma_multiply(0.07) };
             tableau::peindre(&pt, &pl.cam, &pl.t, canvas, &|id| pl.tex.get(&id).map(|h| h.id()), manque, p.dark, saut);
             if pl.t.items.is_empty() && pl.en_cours.is_empty() && pl.edition.is_none() {
-                texte(ui, canvas.center(), Align2::CENTER_CENTER, tr!("Collez avec Ctrl+V, dessinez, ou ajoutez un élément de l'historique"), f(15.0), p.muted);
+                texte(ui, canvas.center(), Align2::CENTER_CENTER, tr!("Vide"), f(15.0), p.muted);
             }
             if !pl.en_cours.is_empty() {
                 let col = tableau::encre(pl.couleur, p.dark);
@@ -1011,7 +1011,6 @@ impl App {
             if pl.tiroir {
                 ui.painter().rect(tiroir, cr(14.0), p.surface, Stroke::new(1.0, p.border), StrokeKind::Inside);
                 texte(ui, pos2(tiroir.left() + 16.0, tiroir.top() + 20.0), Align2::LEFT_CENTER, tr!("HISTORIQUE"), fb(10.5), p.muted);
-                texte(ui, pos2(tiroir.right() - 14.0, tiroir.top() + 20.0), Align2::RIGHT_CENTER, tr!("clic ou glisser"), f(11.0), p.muted);
                 let lignes: Vec<(u64, Kind, bool, String, u32, u32)> = self
                     .store
                     .as_ref()
@@ -1058,7 +1057,7 @@ impl App {
                             let gal = socle::ui::trunc(ui, &t, f(13.0), p.text, r.width() - 54.0);
                             ui.painter().galley(pos2(r.left() + 48.0, r.center().y - gal.size().y / 2.0), gal, p.text);
                             if *secret {
-                                resp.clone().on_hover_text(tr!("Secret : posé en clair sur le tableau si vous l'ajoutez"));
+                                resp.clone().on_hover_text(tr!("Secret : sera visible sur le tableau"));
                             }
                             if resp.clicked() {
                                 pose = Some((*id, pl.cam.monde(canvas.center())));

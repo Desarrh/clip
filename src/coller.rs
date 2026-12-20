@@ -79,10 +79,10 @@ pub fn cible() -> Result<isize, String> {
 fn verifier(c: isize) -> Result<isize, String> {
     let h = c as HWND;
     if c == 0 || unsafe { IsWindow(h) == 0 || IsWindowVisible(h) == 0 || IsIconic(h) != 0 } {
-        return Err(tr!("Copié, mais pas collé : la fenêtre d'avant n'est plus là").into());
+        return Err(tr!("Copié, pas collé : fenêtre fermée").into());
     }
     if !accessible(pid_de(h)) {
-        return Err(tr!("Copié, mais pas collé : cette appli tourne en administrateur. Faites Ctrl+V dedans.").into());
+        return Err(tr!("Copié, pas collé : appli en administrateur (Ctrl+V)").into());
     }
     Ok(c)
 }
@@ -118,12 +118,12 @@ fn coller(cible: isize) -> Result<(), String> {
     let h = cible as HWND;
     // sinon la répétition d'Entrée, ou un Alt encore tenu, arriverait dans l'autre appli
     if !attendre(2000, || !touches_enfoncees()) {
-        return Err(tr!("Copié, mais pas collé : une touche est restée enfoncée").into());
+        return Err(tr!("Copié, pas collé : touche enfoncée").into());
     }
     let devant = || pid_de(unsafe { GetForegroundWindow() }) == pid_de(h);
     unsafe { SetForegroundWindow(h) };
     if !attendre(500, devant) {
-        return Err(tr!("Copié, mais pas collé : la fenêtre d'avant n'a pas repris la main").into());
+        return Err(tr!("Copié, pas collé : fenêtre bloquée").into());
     }
     std::thread::sleep(Duration::from_millis(30)); // le temps que l'appli redonne le focus à son champ
     let touche = |vk: u16, flags: u32| INPUT {
@@ -132,7 +132,7 @@ fn coller(cible: isize) -> Result<(), String> {
     };
     let suite = [touche(VK_CONTROL, 0), touche(VK_V, 0), touche(VK_V, KEYEVENTF_KEYUP), touche(VK_CONTROL, KEYEVENTF_KEYUP)];
     if unsafe { SendInput(suite.len() as u32, suite.as_ptr(), size_of::<INPUT>() as i32) } != suite.len() as u32 {
-        return Err(tr!("Copié, mais pas collé : Windows a refusé la touche").into());
+        return Err(tr!("Copié, pas collé : refus de Windows").into());
     }
     Ok(())
 }

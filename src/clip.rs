@@ -253,7 +253,7 @@ pub fn write(hwnd: HWND, data: &Data, secret: bool) -> Result<(), String> {
     }
     unsafe {
         if !open(hwnd) {
-            return Err(socle::tr!("presse-papiers occupé par une autre app").into());
+            return Err(socle::tr!("Presse-papiers occupé").into());
         }
         EmptyClipboard();
         let mut ok = true;
@@ -267,7 +267,7 @@ pub fn write(hwnd: HWND, data: &Data, secret: bool) -> Result<(), String> {
             }
         }
         CloseClipboard();
-        if ok { Ok(()) } else { Err(socle::tr!("écriture du presse-papiers refusée").into()) }
+        if ok { Ok(()) } else { Err(socle::tr!("Copie refusée").into()) }
     }
 }
 

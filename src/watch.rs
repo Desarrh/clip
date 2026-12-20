@@ -21,6 +21,7 @@ pub enum Event {
     Copied(clip::Copied),
     ShowHistory,
     Capture,
+    Capture3s,
     /// fenêtre rapide : l'ouvrir (ou la fermer), une touche pour elle, un clic ou une appli ailleurs
     Rapide,
     Frappe(crate::clavier::Frappe),
@@ -79,6 +80,8 @@ const TIMER_RENDRE: usize = 9;
 static BULLE: Mutex<Option<String>> = Mutex::new(None);
 /// fenêtre rapide ouverte (0 : fermée)
 static RAPIDE: AtomicIsize = AtomicIsize::new(0);
+/// historique en pause (coche du menu et infobulle de l'icône)
+static PAUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const TIMER_CLEAR: usize = 7;
 static CLEAR_SEQ: AtomicIsize = AtomicIsize::new(0);
@@ -145,23 +148,23 @@ fn apply_hotkeys(hwnd: HWND, warn: bool) {
             HISTORY_ON.store(1, Ordering::Relaxed);
         } else if register(hwnd, HK_HISTORY, &c.fallback) {
             if warn {
-                send(Event::Warn(tr!("{a} est déjà pris par une autre app : historique sur {b}", a = socle::i18n::keys(&c.history), b = socle::i18n::keys(&c.fallback))));
+                send(Event::Warn(tr!("{a} déjà pris : historique sur {b}", a = socle::i18n::keys(&c.history), b = socle::i18n::keys(&c.fallback))));
             }
             HISTORY_ON.store(1, Ordering::Relaxed);
         } else if warn {
-            send(Event::Warn(tr!("Raccourcis {a} et {b} indisponibles (réglages)", a = socle::i18n::keys(&c.history), b = socle::i18n::keys(&c.fallback))));
+            send(Event::Warn(tr!("{a} et {b} déjà pris", a = socle::i18n::keys(&c.history), b = socle::i18n::keys(&c.fallback))));
         }
     }
     if warn {
         for (id, s, actif) in [(HK_RAPIDE, &c.rapide, true), (HK_FILE, &c.file, FILE.load(Ordering::Relaxed))] {
             unsafe { UnregisterHotKey(hwnd, id) };
             if actif && !s.is_empty() && !register(hwnd, id, s) {
-                send(Event::Warn(tr!("{a} est déjà pris : choisissez un autre raccourci dans les réglages", a = socle::i18n::keys(s))));
+                send(Event::Warn(tr!("{a} déjà pris", a = socle::i18n::keys(s))));
             }
         }
         unsafe { UnregisterHotKey(hwnd, HK_CAPTURE) };
         if !register(hwnd, HK_CAPTURE, &c.capture) {
-            send(Event::Warn(tr!("{a} est déjà pris : capture par l'icône de la zone de notification", a = socle::i18n::keys(&c.capture))));
+            send(Event::Warn(tr!("{a} déjà pris", a = socle::i18n::keys(&c.capture))));
         }
     }
 }
@@ -194,7 +197,7 @@ fn tray(hwnd: HWND, op: NOTIFY_ICON_MESSAGE) {
         if nid.hIcon.is_null() {
             nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
         }
-        let tip = wide(tr!("Clip — presse-papiers et captures"));
+        let tip = wide(if PAUSE.load(Ordering::Relaxed) { tr!("Clip (pause)") } else { "Clip" });
         nid.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
         Shell_NotifyIconW(op, &nid);
     }
@@ -206,9 +209,10 @@ fn menu(hwnd: HWND) {
         let (hist, cap) = CONFIG.lock().ok().and_then(|c| c.as_ref().map(|c| (c.history.clone(), c.capture.clone()))).unwrap_or_default();
         AppendMenuW(m, MF_STRING, 1, wide(&format!("{}\t{}", tr!("Historique"), socle::i18n::keys(&hist))).as_ptr());
         AppendMenuW(m, MF_STRING, 2, wide(&format!("{}\t{}", tr!("Capture"), socle::i18n::keys(&cap))).as_ptr());
+        AppendMenuW(m, MF_STRING, 8, wide(tr!("Capture dans 3 s")).as_ptr());
         AppendMenuW(m, if FILE.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING }, 7, wide(tr!("File de collage")).as_ptr());
-        AppendMenuW(m, MF_STRING, 3, wide(tr!("Mettre en pause / reprendre")).as_ptr());
-        AppendMenuW(m, if CACHE.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING }, 6, wide(tr!("Cacher Clip aux partages d'écran")).as_ptr());
+        AppendMenuW(m, if PAUSE.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING }, 3, wide(tr!("Pause")).as_ptr());
+        AppendMenuW(m, if CACHE.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING }, 6, wide(tr!("Cacher aux partages d'écran")).as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         if let Some(v) = MAJ.lock().ok().and_then(|v| v.clone()) {
             AppendMenuW(m, MF_STRING, 5, wide(&tr!("Mettre à jour ({v})", v = v)).as_ptr());
@@ -227,6 +231,7 @@ fn menu(hwnd: HWND) {
             5 => send(Event::Update),
             6 => send(Event::ToggleCache),
             7 => send(Event::File),
+            8 => send(Event::Capture3s),
             _ => {}
         }
     }
@@ -374,6 +379,12 @@ pub fn rapide(hwnd: isize) {
     }
 }
 
+/// L'historique passe en pause ou reprend : l'infobulle de l'icône le dit.
+pub fn en_pause(oui: bool) {
+    PAUSE.store(oui, Ordering::Relaxed);
+    post(WM_LANG, 0);
+}
+
 /// La file de collage s'ouvre ou se ferme : son raccourci est pris ou rendu.
 pub fn file_ouverte(oui: bool) {
     FILE.store(oui, Ordering::Relaxed);
@@ -400,7 +411,7 @@ pub fn start(cfg: Config, sink: Sink) {
             // fenêtre de premier niveau jamais affichée (une fenêtre « message-only » ne reçoit pas TaskbarCreated)
             let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), wide("Clip").as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
             if hwnd.is_null() {
-                send(Event::Warn(tr!("veille du presse-papiers impossible").into()));
+                send(Event::Warn(tr!("Presse-papiers non surveillé").into()));
                 return;
             }
             HWND_WATCH.store(hwnd as isize, Ordering::Relaxed);

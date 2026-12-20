@@ -97,6 +97,7 @@ impl Store {
             Err(e) => return Err(tr!("journal : {e}", e = e)),
         };
         let mut map: BTreeMap<u64, Entry> = BTreeMap::new();
+        let mut supprimes = std::collections::HashSet::new();
         let (mut i, mut ops) = (0usize, 0usize);
         while i + 4 <= data.len() {
             let n = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
@@ -110,6 +111,7 @@ impl Store {
                     }
                     Ok(Op::Del(id)) => {
                         map.remove(&id);
+                        supprimes.insert(id);
                     }
                     Err(_) => {}
                 }
@@ -120,6 +122,13 @@ impl Store {
         // retirer la fin tronquée, sinon tout ce qui serait ajouté derrière deviendrait illisible
         if write && i < data.len() {
             std::fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(i as u64)).map_err(|e| tr!("journal : {e}", e = e))?;
+        }
+        // image d'une entrée supprimée juste avant une coupure, pendant qu'on pouvait encore annuler
+        if write {
+            for id in supprimes.iter().filter(|i| !map.contains_key(i)) {
+                let _ = std::fs::remove_file(img_path(dir, *id));
+                let _ = std::fs::remove_file(dir.join("img").join(format!("{id}.t.bin")));
+            }
         }
         let mut entries: Vec<Entry> = map.into_values().collect();
         entries.sort_by(|a, b| b.t.cmp(&a.t).then(b.id.cmp(&a.id)));
@@ -187,13 +196,29 @@ impl Store {
     }
 
     pub fn delete(&mut self, id: u64) {
-        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
-            let e = self.entries.remove(pos);
-            if e.kind == Kind::Image {
-                let _ = std::fs::remove_file(self.img_path(id));
-                let _ = std::fs::remove_file(self.dir.join("img").join(format!("{id}.t.bin")));
-            }
-            self.write(&Op::Del(id));
+        if let Some(e) = self.retirer(id) {
+            self.effacer_image(&e);
+        }
+    }
+
+    /// Supprime l'entrée du journal, sans toucher à son image (voir `remettre`).
+    pub fn retirer(&mut self, id: u64) -> Option<Entry> {
+        let pos = self.entries.iter().position(|e| e.id == id)?;
+        self.write(&Op::Del(id));
+        Some(self.entries.remove(pos))
+    }
+
+    /// Annule `retirer` : l'entrée reprend sa place dans l'ordre du temps.
+    pub fn remettre(&mut self, e: Entry) {
+        self.write(&Op::Put(e.clone()));
+        let pos = self.entries.partition_point(|x| (x.t, x.id) > (e.t, e.id));
+        self.entries.insert(pos, e);
+    }
+
+    pub fn effacer_image(&self, e: &Entry) {
+        if e.kind == Kind::Image {
+            let _ = std::fs::remove_file(self.img_path(e.id));
+            let _ = std::fs::remove_file(self.dir.join("img").join(format!("{}.t.bin", e.id)));
         }
     }
 

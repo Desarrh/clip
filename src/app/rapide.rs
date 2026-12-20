@@ -109,7 +109,7 @@ impl App {
             let zone = Rect::from_min_max(pos2(sr.left() + 38.0, sr.top()), pos2(sr.right() - 10.0, sr.bottom()));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(zone).layout(egui::Layout::left_to_right(egui::Align::Center)));
             let id = Id::unique("rapide-recherche");
-            c.add(egui::TextEdit::singleline(&mut r.query).id(id).hint_text(egui::RichText::new(tr!("Tapez pour chercher")).color(p.muted)).frame(egui::Frame::NONE).desired_width(zone.width()).margin(egui::Margin::ZERO).font(f(15.0)).text_color(p.text).align(Align2::LEFT_CENTER)).request_focus();
+            c.add(egui::TextEdit::singleline(&mut r.query).id(id).hint_text(egui::RichText::new(tr!("Chercher")).color(p.muted)).frame(egui::Frame::NONE).desired_width(zone.width()).margin(egui::Margin::ZERO).font(f(15.0)).text_color(p.text).align(Align2::LEFT_CENTER)).request_focus();
             self.rapide_resultats(r);
             if entree {
                 choisi = r.ids.get(r.sel).copied();
@@ -118,7 +118,7 @@ impl App {
                 choisi = r.ids.get(n).copied().or(choisi);
             }
             // liste
-            let liste = Rect::from_min_max(pos2(s.left() + 6.0, sr.bottom() + 8.0), pos2(s.right() - 6.0, s.bottom() - 34.0));
+            let liste = Rect::from_min_max(pos2(s.left() + 6.0, sr.bottom() + 8.0), pos2(s.right() - 6.0, s.bottom() - if self.toasts.current().is_some() { 34.0 } else { 6.0 }));
             let defile = std::mem::take(&mut r.defile);
             ui.scope_builder(egui::UiBuilder::new().max_rect(liste), |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("rapide-liste").show(ui, |ui| {
@@ -135,15 +135,12 @@ impl App {
                 });
             });
             if r.ids.is_empty() {
-                texte(ui, liste.center(), Align2::CENTER_CENTER, if r.query.trim().is_empty() { tr!("Historique vide") } else { tr!("Aucun résultat") }, f(14.0), p.muted);
+                texte(ui, liste.center(), Align2::CENTER_CENTER, if r.query.trim().is_empty() { tr!("Vide") } else { tr!("Aucun") }, f(14.0), p.muted);
             }
-            // pied : message, sinon les touches
+            // pied : un message, sinon rien
             let pied = Rect::from_min_max(pos2(s.left() + 16.0, s.bottom() - 30.0), pos2(s.right() - 16.0, s.bottom() - 4.0));
             if self.toasts.current().is_some() {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(pied).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| self.toasts.ui(ui, &p));
-            } else {
-                let aide = if self.s.coller_direct { tr!("Entrée colle  ·  Alt+1…9  ·  Échap ferme") } else { tr!("Entrée copie  ·  Alt+1…9  ·  Échap ferme") };
-                texte(ui, pied.left_center(), Align2::LEFT_CENTER, aide, f(11.5), p.muted);
             }
         });
         if let Some(id) = choisi {

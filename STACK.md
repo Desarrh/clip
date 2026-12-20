@@ -1,4 +1,4 @@
-# Clip — stack technique (v0.13.0)
+# Clip — stack technique (v0.14.0)
 
 ## 1. But et direction
 Presse-papiers à mémoire longue + capture d'écran, avec OCR local. Remplace Win+V (sans le désactiver) et l'outil Capture. Tout reste local et chiffré.
@@ -65,6 +65,9 @@ Les images ont une miniature (cache chiffré `img*.t.bin`, 360 px) dans leur car
 Réglages (roue de l'en-tête, ou Ctrl+K) : Apparence : onglet commun du socle (fond uni, image, dossier, fond d'écran Windows, Spotlight ; flou, opacité du verre jusqu'à 0 %, accent, animations), puis Fenêtre (fermer en perdant le focus, fermer après une copie) ; thème **Sombre / Clair / Comme Windows** (en premier dans Apparence, et dans Ctrl+K ; « Comme Windows » suit Windows en direct). L'ancien réglage `sombre` (avant 0.4.1) devient une fois `apparence.theme`. Glisser une image sur la fenêtre n'est accepté que pendant qu'Apparence est ouverte (ailleurs, un dépôt pourrait venir d'une carte de Mémoire elle-même, donc d'une image privée), et la fenêtre ne se ferme pas en perdant le focus tant qu'Apparence est ouverte. Fonds préparés en cache dans `%LOCALAPPDATA%\Memoire\fonds` (`MemoireTest` en mode test).
 **File de collage** (Ctrl+Q, bouton de l'en-tête, menu de l'icône) : chaque copie s'y ajoute (jamais un secret), Ctrl+Alt+V colle la suivante dans l'appli au premier plan ; le raccourci n'est pris que pendant qu'une file est ouverte, et elle se ferme après la dernière. 150 ms au moins entre deux collages, pour que l'appli ait lu le presse-papiers.
 **Fenêtre rapide** (Alt+Maj+V) : `WS_EX_NOACTIVATE`, sur l'écran de l'appli en cours. Pas de crochet clavier : lettres, chiffres, signes, AltGr et touches de navigation sont réservés par `RegisterHotKey` et rendus à la fermeture (Échap, Entrée, clic ailleurs, changement d'appli). Si une touche simple est déjà prise par une autre appli, la fenêtre prend le focus normalement. Un clic dans l'appli en cours ne change pas le premier plan : il est vu par une minuterie de 30 ms, active seulement quand la fenêtre est ouverte.
+**Supprimer** : `Store::retirer` écrit la suppression au journal mais garde l'image 10 s (« Annuler » en bas, Ctrl+Z) ; image effacée au délai, quand la fenêtre se cache, à la suppression suivante ou en quittant (et au démarrage suivant après une coupure).
+**Capture dans 3 s** (horloge de l'en-tête, menu de l'icône, Ctrl+K) : la fenêtre se cache, l'écran est figé 3 s plus tard.
+**Textes** : le plus court possible, aucune phrase d'explication affichée ; le détail est en infobulle.
 **Épingler à l'écran** (Ctrl+Maj+P, P dans l'éditeur) : image, ou texte dessiné en image.
 Capture avec Ctrl+Maj+S. Dans l'overlay, F choisit une fenêtre, E un écran et R une zone. L'éditeur propose les outils V (choisir), A, R, E, S, T, N et B, ainsi que Suppr, Ctrl+Z, Ctrl+Y, P, Entrée, Ctrl+S et Échap.
 

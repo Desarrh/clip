@@ -218,17 +218,16 @@ impl App {
         let (lx, rx) = (s.left() + self.marge(), s.right() - self.marge());
         let titre = texte(ui, pos2(lx, s.top() + 48.0), Align2::LEFT_CENTER, "Clip", FontId::new(34.0, theme::display()), p.text);
         let n = self.store.as_ref().map_or(0, |s| s.entries.len());
-        let c = texte(ui, pos2(titre.right() + 28.0, s.top() + 54.0), Align2::LEFT_CENTER, &tr!("{n} entrée|{n} entrées", n = n), f(13.0), p.muted);
-        // chiffré : une icône, le détail en infobulle
+        let c = texte(ui, pos2(titre.right() + 28.0, s.top() + 54.0), Align2::LEFT_CENTER, &n.to_string(), f(13.0), p.muted);
+        // nombre et bouclier : le détail en infobulle
         let cadenas = Rect::from_center_size(pos2(c.right() + 14.0, c.center().y), vec2(18.0, 18.0));
-        ui.interact(cadenas, Id::unique("chiffre"), Sense::hover()).on_hover_text(tr!("Chiffrées sur ce PC"));
+        ui.interact(c.union(cadenas), Id::unique("chiffre"), Sense::hover()).on_hover_text(tr!("{n} entrée, chiffrée sur ce PC|{n} entrées, chiffrées sur ce PC", n = n));
         icone(ui, cadenas.center(), 13.0, Icon::Shield, t.discret);
 
         // Capture (seul aplat d'accent de l'en-tête), puis Réglages
-        let lab = format!("{}  {}", tr!("Capture"), socle::i18n::keys(&self.s.raccourci_capture));
-        let g = ui.painter().layout_no_wrap(lab, fb(13.0), p.on_accent);
+        let g = ui.painter().layout_no_wrap(tr!("Capture").into(), fb(13.0), p.on_accent);
         let cap = Rect::from_min_size(pos2(rx - g.size().x - 62.0, s.top() + 30.0), vec2(g.size().x + 62.0, 38.0));
-        let rc = ui.interact(cap, Id::unique("capture"), Sense::click());
+        let rc = ui.interact(cap, Id::unique("capture"), Sense::click()).on_hover_text(socle::i18n::keys(&self.s.raccourci_capture));
         ui.painter().rect_filled(cap, cr(19.0), p.accent);
         anim::fond(ui, cap, &rc, false, Color32::WHITE.gamma_multiply(0.12), Color32::WHITE.gamma_multiply(0.12), cr(19.0));
         icone(ui, pos2(cap.left() + 22.0, cap.center().y), 16.0, Icon::Camera, p.on_accent);
@@ -236,7 +235,14 @@ impl App {
         if rc.clicked() {
             self.run_command("capture");
         }
-        let ap = Rect::from_center_size(pos2(cap.left() - 27.0, cap.center().y), vec2(38.0, 38.0));
+        let c3 = Rect::from_center_size(pos2(cap.left() - 27.0, cap.center().y), vec2(38.0, 38.0));
+        let r3 = ui.interact(c3, Id::unique("capture-3s"), Sense::click()).on_hover_text(tr!("Capture dans 3 s"));
+        anim::fond(ui, c3, &r3, false, p.hover_bg, p.sel_bg, cr(19.0));
+        icone(ui, c3.center(), 18.0, Icon::Clock, if r3.hovered() { p.accent } else { p.muted });
+        if r3.clicked() {
+            self.run_command("capture_3s");
+        }
+        let ap = Rect::from_center_size(pos2(c3.center().x - 46.0, cap.center().y), vec2(38.0, 38.0));
         let ra = ui.interact(ap, Id::unique("reglages"), Sense::click()).on_hover_text(tr!("Réglages"));
         anim::fond(ui, ap, &ra, self.apparence, p.hover_bg, p.sel_bg, cr(19.0));
         icone(ui, ap.center(), 18.0, Icon::Settings, if ra.hovered() || self.apparence { p.accent } else { p.muted });
@@ -269,7 +275,7 @@ impl App {
         }
 
         // une nouvelle version existe : pastille à gauche des boutons, un clic l'installe
-        let zone = Rect::from_min_max(pos2(fb_.left() - 220.0, sb.center().y - 11.0), pos2(fb_.left() - 12.0, sb.center().y + 11.0));
+        let zone = Rect::from_min_max(pos2((fb_.left() - 220.0).max(cadenas.right() + 8.0), sb.center().y - 11.0), pos2(fb_.left() - 12.0, sb.center().y + 11.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(zone).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| self.maj.pastille(ui, &p));
 
         // recherche (dans tout l'historique)
@@ -279,9 +285,9 @@ impl App {
         icone(ui, pos2(sr.left() + 24.0, sr.center().y), 18.0, Icon::Search, p.accent);
         let droite = if self.query.is_empty() {
             // touches : raccourci d'ouverture et palette de commandes
-            let debut = sr.right() - 120.0;
+            let debut = sr.right() - 62.0;
             let mut kx = debut;
-            for k in [socle::i18n::keys(&self.s.raccourci_historique).replace('+', " "), "Ctrl K".to_string()] {
+            for k in ["Ctrl K".to_string()] {
                 let g = ui.painter().layout_no_wrap(k, f(11.0), p.muted);
                 let r = Rect::from_min_size(pos2(kx, sr.center().y - 9.0), vec2(g.size().x + 10.0, 18.0));
                 ui.painter().rect(r, cr(5.0), t.pastille, Stroke::new(1.0, p.border), StrokeKind::Inside);
@@ -412,13 +418,13 @@ impl App {
         if self.results.is_empty() {
             let auj = chrono::Local::now().date_naive();
             let msg = if !self.query.trim().is_empty() {
-                tr!("Aucun résultat")
+                tr!("Aucun")
             } else if self.store.as_ref().is_some_and(|s| s.entries.is_empty()) {
-                tr!("Historique vide")
+                tr!("Vide")
             } else if self.jour_vu.is_none() && self.filter != 5 && self.jours.first().is_none_or(|d| d.0 != auj) {
-                tr!("Rien aujourd'hui")
+                tr!("Rien")
             } else {
-                tr!("Rien ici")
+                tr!("Rien")
             };
             let r = texte(ui, ui.max_rect().center_top() + vec2(0.0, 60.0), Align2::CENTER_CENTER, msg, f(14.0), p.muted);
             if self.hab.avec_image() {
@@ -488,7 +494,7 @@ impl App {
                 // aperçu : l'œil est toujours là (un bouton qui n'apparaît qu'au survol disparaissait
                 // dès que la souris arrivait dessus, et il fallait cliquer deux fois)
                 let b = self.rect_oeil(r, i);
-                let rb = ui.interact(b, Id::unique(("agrandir", id)), Sense::click()).on_hover_text(tr!("Aperçu en grand (Espace)"));
+                let rb = ui.interact(b, Id::unique(("agrandir", id)), Sense::click()).on_hover_text(tr!("Aperçu (Espace)"));
                 let (fond, trait_) = if rb.hovered() { (p.accent, p.on_accent) } else { (t.pastille, p.accent) };
                 ui.painter().rect_filled(b, cr(13.0), fond);
                 icone(ui, b.center(), 19.0, Icon::Eye, trait_);
@@ -602,7 +608,7 @@ impl App {
         let quand = if rang.is_some() {
             String::new()
         } else if d == auj {
-            tr!("il y a {t}", t = socle::ui::ago((now() - e.t) as f32))
+            socle::ui::ago((now() - e.t) as f32)
         } else {
             chrono::DateTime::from_timestamp(e.t, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
         };
@@ -677,9 +683,9 @@ impl App {
                 }
                 texte(ui, pos2(body.left(), ir.bottom() + 14.0 * k), Align2::LEFT_CENTER, &format!("{} × {}", e.w, e.h), f(12.5), p.muted);
                 if !e.text.trim().is_empty() {
-                    let pr = Rect::from_center_size(pos2(body.right() - 49.0 * k, ir.bottom() + 14.0 * k), vec2(98.0 * k, 20.0 * k));
+                    let pr = Rect::from_center_size(pos2(body.right() - 22.0 * k, ir.bottom() + 14.0 * k), vec2(44.0 * k, 20.0 * k));
                     ui.painter().rect_filled(pr, cr(10.0), t.pastille);
-                    texte(ui, pr.center(), Align2::CENTER_CENTER, tr!("texte reconnu"), f(11.0), p.accent);
+                    texte(ui, pr.center(), Align2::CENTER_CENTER, tr!("OCR"), f(11.0), p.accent);
                 }
             }
             Genre::Secret if !revele => {
@@ -720,10 +726,10 @@ impl App {
         let image = self.hab.avec_image();
         // actif : un point vert (détail en infobulle) ; en pause : écrit, en rouge
         let er = if self.paused {
-            texte(ui, pos2(rx, y), Align2::RIGHT_CENTER, tr!("● en pause"), f(12.0), p.del)
+            texte(ui, pos2(rx, y), Align2::RIGHT_CENTER, tr!("● pause"), f(12.0), p.del)
         } else {
             let r = Rect::from_center_size(pos2(rx - 6.0, y), vec2(12.0, 12.0));
-            ui.interact(r, Id::unique("etat"), Sense::hover()).on_hover_text(tr!("Enregistrement actif"));
+            ui.interact(r, Id::unique("etat"), Sense::hover()).on_hover_text(tr!("Actif"));
             ui.painter().circle_filled(r.center(), 3.5, p.add);
             r
         };
@@ -741,7 +747,8 @@ impl App {
         if self.file.is_some() {
             x = self.pied_file(ui, y, x) - 20.0;
         }
-        if self.toasts.current().is_some() {
+        self.pied_annuler(ui.ctx(), pos2(lx, y));
+        if self.supprimees.is_none() && self.toasts.current().is_some() {
             let zone = Rect::from_min_max(pos2(lx, y - 12.0), pos2(x, y + 12.0));
             if image {
                 self.hab.marquer(ui.ctx(), zone.expand2(vec2(10.0, 2.0)), 8.0);
@@ -751,11 +758,36 @@ impl App {
     }
 
 
+    /// Après une suppression : « Annuler », pendant 10 s (au-dessus de tout, aperçu compris).
+    fn pied_annuler(&mut self, ctx: &egui::Context, au: Pos2) {
+        const DELAI: std::time::Duration = std::time::Duration::from_secs(10);
+        let Some((v, quand)) = self.supprimees.as_ref() else { return };
+        let (n, passe) = (v.len(), quand.elapsed());
+        if passe >= DELAI {
+            return self.oublier_supprimees();
+        }
+        ctx.request_repaint_after(DELAI - passe);
+        let p = self.opaque;
+        let t = if n == 1 { tr!("Supprimé").to_string() } else { tr!("{n} supprimée|{n} supprimées", n = n) };
+        let clic = egui::Area::new(Id::unique("annuler-suppr")).order(egui::Order::Foreground).fixed_pos(au - vec2(0.0, 13.0)).show(ctx, |ui| {
+            let g = ui.painter().layout_no_wrap(t, f(12.0), p.text);
+            let a = ui.painter().layout_no_wrap(tr!("Annuler").into(), fb(12.0), p.accent);
+            let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + a.size().x + 42.0, 26.0), Sense::click());
+            ui.painter().rect(r, cr(13.0), if resp.hovered() { p.hover_bg } else { p.surface }, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            ui.painter().galley(pos2(r.left() + 14.0, r.center().y - g.size().y / 2.0), g.clone(), p.text);
+            ui.painter().galley(pos2(r.left() + 28.0 + g.size().x, r.center().y - a.size().y / 2.0), a, p.accent);
+            resp.on_hover_text("Ctrl+Z").clicked()
+        });
+        if clic.inner {
+            self.annuler_suppression();
+        }
+    }
+
     /// File de collage : combien, quelle touche colle la suivante, et de quoi l'arrêter. Rend son bord gauche.
     fn pied_file(&mut self, ui: &mut Ui, y: f32, droite: f32) -> f32 {
         let p = self.pal;
         let Some(n) = self.file.as_ref().map(|q| q.len()) else { return droite };
-        let t = if n == 0 { tr!("File ouverte : copiez, tout s'y range dans l'ordre").to_string() } else { tr!("File : {n} à coller avec {k}", n = n, k = socle::i18n::keys(&self.s.raccourci_file)) };
+        let t = tr!("File : {n} · {k}", n = n, k = socle::i18n::keys(&self.s.raccourci_file));
         let g = ui.painter().layout_no_wrap(t, fb(12.0), p.text);
         let r = Rect::from_min_max(pos2(droite - g.size().x - 52.0, y - 13.0), pos2(droite, y + 13.0));
         if self.hab.avec_image() {
@@ -764,7 +796,7 @@ impl App {
         ui.painter().rect(r, cr(13.0), p.sel_bg, Stroke::new(1.0, p.accent), StrokeKind::Inside);
         ui.painter().galley(pos2(r.left() + 14.0, y - g.size().y / 2.0), g, p.text);
         let c = Rect::from_center_size(pos2(r.right() - 16.0, y), vec2(20.0, 20.0));
-        let rc = ui.interact(c, Id::unique("file-arreter"), Sense::click()).on_hover_text(tr!("Arrêter la file"));
+        let rc = ui.interact(c, Id::unique("file-arreter"), Sense::click()).on_hover_text(tr!("Arrêter"));
         icone(ui, c.center(), 10.0, Icon::Close, if rc.hovered() { p.accent } else { p.muted });
         if rc.clicked() {
             self.basculer_file();
@@ -866,6 +898,9 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) {
             self.run_command("premier_plan");
+        }
+        if self.supprimees.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+            self.annuler_suppression();
         }
         if del {
             self.run_command("supprimer");
@@ -1008,7 +1043,7 @@ impl App {
             if e.kind == Kind::Image && bouton(ui, &p, Icon::Search, tr!("Lire le QR code"), false, false).clicked() {
                 cmd = Some("qr");
             }
-            if e.kind == Kind::Text && !e.secret && bouton(ui, &p, Icon::Star, tr!("Enregistrer comme snippet"), false, false).clicked() {
+            if e.kind == Kind::Text && !e.secret && bouton(ui, &p, Icon::Star, tr!("Créer un snippet"), false, false).clicked() {
                 cmd = Some("snippet_depuis");
             }
             if bouton(ui, &p, Icon::Pin, if e.pinned { tr!("Désépingler") } else { tr!("Épingler") }, false, e.pinned).clicked() {
@@ -1023,14 +1058,14 @@ impl App {
             if e.kind == Kind::Image && !e.text.trim().is_empty() && bouton(ui, &p, Icon::TextFile, tr!("Copier le texte (Ctrl+Maj+C)"), false, false).clicked() {
                 cmd = Some("ocr");
             }
-            if App::file_of(e).is_some() && bouton(ui, &p, Icon::Folder, tr!("Afficher dans l'explorateur (Ctrl+E)"), false, false).clicked() {
+            if App::file_of(e).is_some() && bouton(ui, &p, Icon::Folder, tr!("Ouvrir le dossier (Ctrl+E)"), false, false).clicked() {
                 cmd = Some("explorer");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if bouton(ui, &p, Icon::Trash, tr!("Supprimer (Suppr)"), false, false).clicked() {
                     cmd = Some("supprimer");
                 }
-                if bouton(ui, &p, Icon::Pin, tr!("Garder au premier plan (Ctrl+T)"), false, self.on_top).clicked() {
+                if bouton(ui, &p, Icon::Pin, tr!("Premier plan (Ctrl+T)"), false, self.on_top).clicked() {
                     cmd = Some("premier_plan");
                 }
             });
@@ -1109,7 +1144,7 @@ impl App {
         if ocr_h > 0.0 {
             let or = Rect::from_min_max(pos2(corps.left(), corps.bottom() - ocr_h), corps.max);
             ui.painter().rect_filled(or, cr(12.0), p.code);
-            texte(ui, pos2(or.left() + 16.0, or.top() + 18.0), Align2::LEFT_CENTER, tr!("TEXTE RECONNU"), fb(10.5), p.muted);
+            texte(ui, pos2(or.left() + 16.0, or.top() + 18.0), Align2::LEFT_CENTER, tr!("OCR"), fb(10.5), p.muted);
             if texte_ocr {
                 let cb = Rect::from_center_size(pos2(or.right() - 22.0, or.top() + 18.0), vec2(24.0, 22.0));
                 let rcb = ui.interact(cb, Id::unique("ocr-copier"), Sense::click()).on_hover_text(tr!("Copier le texte (Ctrl+Maj+C)"));
@@ -1135,9 +1170,12 @@ impl App {
     /// un dépôt pourrait venir d'une carte glissée depuis Mémoire elle-même, dont l'image est privée).
     fn draw_apparence(&mut self, ctx: &egui::Context) {
         let op = self.opaque;
-        // deux colonnes qui défilent : fond à gauche ; texte, nuit, thèmes, fenêtre, raccourcis à droite
-        let haut = (ctx.content_rect().height() - 140.0).max(200.0);
-        let m = socle::ui::modal(ctx, "apparence", &op, 1000.0, 40.0, |ui| {
+        // tout défile ensemble ; deux colonnes (fond | texte, nuit, thèmes, fenêtre, raccourcis) si elles tiennent
+        let ecran = ctx.content_rect();
+        let haut = (ecran.height() - 120.0).max(120.0);
+        let large = (ecran.width() - 60.0).min(1000.0);
+        let deux = large >= 960.0;
+        let m = socle::ui::modal(ctx, "apparence", &op, if deux { large } else { large.min(620.0) }, 24.0, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
@@ -1145,13 +1183,19 @@ impl App {
             });
             ui.add_space(10.0);
             egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
-                self.maj.bloc(ui, &op);
-                ui.add_space(12.0);
-                ui.columns(2, |c| {
-                    egui::ScrollArea::vertical().id_salt("reg-g").max_height(haut).min_scrolled_height(haut).show(&mut c[0], |ui| {
-                        self.hab.reglages_fond(ui); // thème (sombre, clair, comme Windows) en premier
-                    });
-                    egui::ScrollArea::vertical().id_salt("reg-d").max_height(haut).min_scrolled_height(haut).show(&mut c[1], |ui| self.reglages_droite(ui, &op));
+                egui::ScrollArea::vertical().id_salt("reg").max_height(haut).min_scrolled_height(haut).show(ui, |ui| {
+                    self.maj.bloc(ui, &op);
+                    ui.add_space(12.0);
+                    if deux {
+                        ui.columns(2, |c| {
+                            self.hab.reglages_fond(&mut c[0]); // thème (sombre, clair, comme Windows) en premier
+                            self.reglages_droite(&mut c[1], &op);
+                        });
+                    } else {
+                        self.hab.reglages_fond(ui);
+                        ui.add_space(14.0);
+                        self.reglages_droite(ui, &op);
+                    }
                 });
             });
         });
@@ -1175,18 +1219,18 @@ impl App {
         ui.label(egui::RichText::new(tr!("Fenêtre")).size(theme::taille::TITRE).strong());
         ui.add_space(4.0);
         let mut focus = self.s.fermer_perte_focus;
-        if ui.checkbox(&mut focus, tr!("Fermer en perdant le focus")).changed() {
+        if ui.checkbox(&mut focus, tr!("Fermer au clic ailleurs")).changed() {
             self.run_command("fermer_focus");
         }
         let mut copie = self.s.fermer_apres_copie;
-        if ui.checkbox(&mut copie, tr!("Fermer après une copie")).changed() {
+        if ui.checkbox(&mut copie, tr!("Fermer après copie")).changed() {
             self.run_command("fermer_copie");
         }
-        if ui.checkbox(&mut self.s.coller_direct, tr!("Entrée colle dans la fenêtre d'avant")).on_hover_text(tr!("Décoché : Entrée et Alt+1…9 copient seulement")).changed() {
+        if ui.checkbox(&mut self.s.coller_direct, tr!("Entrée colle directement")).on_hover_text(tr!("Sinon, copie seulement")).changed() {
             self.saver.touch();
         }
         let mut cache = self.s.cacher_partages;
-        if ui.checkbox(&mut cache, tr!("Cacher Clip aux partages d'écran")).on_hover_text(tr!("Absent des partages, des enregistrements et de la prise en main à distance. À décocher aussi depuis l'icône près de l'horloge.")).changed() {
+        if ui.checkbox(&mut cache, tr!("Cacher aux partages d'écran")).on_hover_text(tr!("Aussi à distance. Se décoche depuis l'icône.")).changed() {
             self.basculer_partages();
         }
         ui.add_space(14.0);
@@ -1211,10 +1255,10 @@ impl App {
         let entree = |id: &str, nom: &str, defaut: &str, v: &str| Entree { raccourci: Raccourci::lire(v), ..Entree::new(id, nom, Raccourci::lire(defaut)) };
         let mut liste = vec![
             entree("historique", tr!("Historique"), &d.raccourci_historique, &self.s.raccourci_historique),
-            entree("secours", tr!("Secours de l'historique"), &d.raccourci_secours, &self.s.raccourci_secours),
+            entree("secours", tr!("Historique (secours)"), &d.raccourci_secours, &self.s.raccourci_secours),
             entree("capture", tr!("Capture"), &d.raccourci_capture, &self.s.raccourci_capture),
             entree("rapide", tr!("Fenêtre rapide"), &d.raccourci_rapide, &self.s.raccourci_rapide),
-            entree("file", tr!("Coller la suite de la file"), &d.raccourci_file, &self.s.raccourci_file),
+            entree("file", tr!("Coller la suite"), &d.raccourci_file, &self.s.raccourci_file),
         ];
         if let Some(i) = editeur(ui, p, id_raccourcis(), "Clip", &mut liste) {
             let v = liste[i].raccourci.map(|r| r.texte()).unwrap_or_default();
