@@ -5,6 +5,7 @@ use super::fil::{cr, f, fb, icone, texte};
 use super::App;
 use crate::cartes::{self, Genre};
 use crate::clavier::Frappe;
+use crate::snippets::{self, Snippet};
 use crate::store::Kind;
 use egui::{Align2, Color32, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use socle::icons::Icon;
@@ -19,12 +20,30 @@ pub struct Rapide {
     pub(super) query: String,
     pub(super) sel: usize,
     ids: Vec<u64>,
+    /// tous les snippets, et ceux dont le nom répond à la recherche (devant l'historique)
+    snippets: Vec<Snippet>,
+    trouves: Vec<usize>,
     cle: Option<(String, u64)>,
     /// Alt+1…9 reçu
     pub rang: Option<usize>,
     defile: bool,
     pub(super) miniatures: std::collections::HashMap<u64, Option<egui::TextureHandle>>,
     pub fermer: bool,
+}
+
+impl Rapide {
+    /// Lignes de la liste : les snippets trouvés, puis les entrées.
+    fn nombre(&self) -> usize {
+        self.trouves.len() + self.ids.len()
+    }
+
+    fn snippet(&self, i: usize) -> Option<&Snippet> {
+        self.trouves.get(i).and_then(|k| self.snippets.get(*k))
+    }
+
+    fn entree(&self, i: usize) -> Option<u64> {
+        self.ids.get(i.checked_sub(self.trouves.len())?).copied()
+    }
 }
 
 impl App {
@@ -39,7 +58,7 @@ impl App {
         theme::apply(ctx, &self.opaque);
         ctx.all_styles_mut(|s| s.visuals.text_cursor.blink = false);
         self.revealed.clear(); // chaque ouverture repart avec les secrets masqués
-        let mut r = Rapide::default();
+        let mut r = Rapide { snippets: snippets::charger(&self.dir).unwrap_or_default(), ..Default::default() };
         // captures de test : « rapide », « rapide=<recherche> »
         if socle::testmode::enabled() {
             if let Some(q) = std::env::var("MEMOIRE_SCENE").ok().as_deref().and_then(|s| s.strip_prefix("rapide=")) {
@@ -79,7 +98,10 @@ impl App {
         } else {
             self.index.chercher(&st.entries, &r.query).into_iter().take(60).map(|i| st.entries[i].id).collect()
         };
-        r.sel = r.sel.min(r.ids.len().saturating_sub(1));
+        // le nom du snippet commence par ce qu'on tape, ou l'un de ses mots
+        let q = socle::fuzzy::fold(r.query.trim());
+        r.trouves = r.snippets.iter().enumerate().filter(|(_, s)| q.len() >= 2 && socle::fuzzy::fold(&s.nom).split([' ', '-', '_', '.']).any(|m| m.starts_with(&q))).map(|(i, _)| i).take(3).collect();
+        r.sel = r.sel.min(r.nombre().saturating_sub(1));
         r.cle = cle;
     }
 
@@ -101,14 +123,14 @@ impl App {
         if haut && r.sel > 0 {
             (r.sel, r.defile) = (r.sel - 1, true);
         }
-        if bas && r.sel + 1 < r.ids.len() {
+        if bas && r.sel + 1 < r.nombre() {
             (r.sel, r.defile) = (r.sel + 1, true);
         }
         if page_haut {
             (r.sel, r.defile) = (r.sel.saturating_sub(8), true);
         }
         if page_bas {
-            (r.sel, r.defile) = ((r.sel + 8).min(r.ids.len().saturating_sub(1)), true);
+            (r.sel, r.defile) = ((r.sel + 8).min(r.nombre().saturating_sub(1)), true);
         }
         let mut choisi = None;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.surface)).show(root, |ui| {
@@ -124,29 +146,29 @@ impl App {
             c.add(egui::TextEdit::singleline(&mut r.query).id(id).hint_text(egui::RichText::new(tr!("Chercher")).color(p.muted)).frame(egui::Frame::NONE).desired_width(zone.width()).margin(egui::Margin::ZERO).font(f(15.0)).text_color(p.text).align(Align2::LEFT_CENTER)).request_focus();
             self.rapide_resultats(r);
             if entree {
-                choisi = r.ids.get(r.sel).copied();
+                choisi = Some(r.sel);
             }
             if let Some(n) = r.rang.take() {
-                choisi = r.ids.get(n).copied().or(choisi);
+                choisi = Some(n).filter(|n| *n < r.nombre()).or(choisi);
             }
             // liste
             let liste = Rect::from_min_max(pos2(s.left() + 6.0, sr.bottom() + 8.0), pos2(s.right() - 6.0, s.bottom() - if self.toasts.current().is_some() { 34.0 } else { 6.0 }));
             let defile = std::mem::take(&mut r.defile);
             ui.scope_builder(egui::UiBuilder::new().max_rect(liste), |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("rapide-liste").show(ui, |ui| {
-                    let (tout, _) = ui.allocate_exact_size(vec2(ui.available_width(), LIGNE * r.ids.len() as f32), Sense::hover());
-                    for i in 0..r.ids.len() {
+                    let (tout, _) = ui.allocate_exact_size(vec2(ui.available_width(), LIGNE * r.nombre() as f32), Sense::hover());
+                    for i in 0..r.nombre() {
                         let l = Rect::from_min_size(pos2(tout.left(), tout.top() + i as f32 * LIGNE), vec2(tout.width(), LIGNE));
                         if i == r.sel && defile {
                             ui.scroll_to_rect(l, None);
                         }
                         if l.intersects(ui.clip_rect()) && self.rapide_ligne(ui, r, i, l) {
-                            choisi = r.ids.get(i).copied();
+                            choisi = Some(i);
                         }
                     }
                 });
             });
-            if r.ids.is_empty() {
+            if r.nombre() == 0 {
                 texte(ui, liste.center(), Align2::CENTER_CENTER, if r.query.trim().is_empty() { tr!("Vide") } else { tr!("Aucun") }, f(14.0), p.muted);
             }
             // pied : un message, sinon rien
@@ -155,7 +177,14 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(pied).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| self.toasts.ui(ui, &p));
             }
         });
-        if let Some(id) = choisi {
+        if let Some(s) = choisi.and_then(|i| r.snippet(i)).cloned() {
+            r.fermer = true;
+            if snippets::analyser(&s.texte).champs.is_empty() {
+                self.coller_snippet(&s);
+            } else {
+                self.out.snippet = Some(s.id);
+            }
+        } else if let Some(id) = choisi.and_then(|i| r.entree(i)) {
             let masque = self.masque(&[id]);
             self.coller(&[id]);
             // un secret est seulement copié : la fenêtre reste pour le dire
@@ -166,7 +195,10 @@ impl App {
     /// Une ligne ; vrai si on clique dessus.
     fn rapide_ligne(&mut self, ui: &mut Ui, r: &mut Rapide, i: usize, l: Rect) -> bool {
         let p = self.opaque;
-        let Some(e) = self.store.as_ref().and_then(|s| s.get(r.ids[i])) else { return false };
+        if let Some(s) = r.snippet(i) {
+            return ligne_snippet(ui, &p, s, i, i == r.sel, l);
+        }
+        let Some(e) = r.entree(i).and_then(|id| self.store.as_ref()?.get(id)) else { return false };
         let g = cartes::genre(e);
         let resp = ui.interact(l, Id::unique(("rapide", e.id)), Sense::click());
         if i == r.sel || resp.hovered() {
@@ -203,14 +235,36 @@ impl App {
         let q = r.query.trim();
         let gal = if q.is_empty() || g == Genre::Secret { socle::ui::trunc(ui, &t, f(14.0), p.text, large) } else { socle::ui::highlighted(ui, &t, q, f(14.0), p.text, p.accent, large) };
         ui.painter().galley(pos2(l.left() + 52.0, l.center().y - gal.size().y / 2.0), gal, p.text);
-        if i < 9 {
-            let b = Rect::from_center_size(pos2(l.right() - 22.0, l.center().y), vec2(24.0, 18.0));
-            ui.painter().rect_filled(b, cr(5.0), socle::theme::blend(p.surface, p.text, 0.08));
-            texte(ui, b.center(), Align2::CENTER_CENTER, &(i + 1).to_string(), fb(11.0), p.muted);
-        }
+        numero(ui, &p, i, l);
         if e.pinned {
             icone(ui, pos2(l.right() - 46.0, l.center().y), 12.0, Icon::Pin, p.accent);
         }
         resp.clicked()
     }
+}
+
+/// Pastille du numéro Alt+n.
+fn numero(ui: &Ui, p: &socle::theme::Palette, i: usize, l: Rect) {
+    if i < 9 {
+        let b = Rect::from_center_size(pos2(l.right() - 22.0, l.center().y), vec2(24.0, 18.0));
+        ui.painter().rect_filled(b, cr(5.0), socle::theme::blend(p.surface, p.text, 0.08));
+        texte(ui, b.center(), Align2::CENTER_CENTER, &(i + 1).to_string(), fb(11.0), p.muted);
+    }
+}
+
+/// Un snippet : son nom, puis le début de son texte. Vrai si on clique dessus.
+fn ligne_snippet(ui: &Ui, p: &socle::theme::Palette, s: &Snippet, i: usize, choisi: bool, l: Rect) -> bool {
+    let resp = ui.interact(l, Id::unique(("rapide-snippet", s.id)), Sense::click());
+    if choisi || resp.hovered() {
+        ui.painter().rect_filled(l.shrink2(vec2(2.0, 1.0)), cr(8.0), if choisi { p.sel_bg } else { p.hover_bg });
+    }
+    icone(ui, pos2(l.left() + 26.0, l.center().y), 17.0, Icon::Star, p.accent);
+    let large = l.width() - 96.0;
+    let nom = socle::ui::trunc(ui, &s.nom, fb(14.0), p.text, large * 0.6);
+    let x = l.left() + 52.0 + nom.size().x + 10.0;
+    ui.painter().galley(pos2(l.left() + 52.0, l.center().y - nom.size().y / 2.0), nom, p.text);
+    let suite = socle::ui::trunc(ui, &super::one_line(&s.texte), f(13.0), p.muted, l.right() - 44.0 - x);
+    ui.painter().galley(pos2(x, l.center().y - suite.size().y / 2.0), suite, p.muted);
+    numero(ui, p, i, l);
+    resp.clicked()
 }

@@ -372,7 +372,10 @@ const RELECTURES: u32 = 20;
 fn relire(hwnd: HWND) {
     let Some((o, reste)) = A_RELIRE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     match clip::read(hwnd) {
-        Ok(Some(data)) => send(Event::Copied(clip::Copied { data, src: o.src, title: o.title })),
+        Ok(Some(data)) => {
+            let empreinte = if let clip::Data::Image { rgba, w, h } = &data { crate::store::hash_image(rgba, *w, *h) } else { 0 };
+            send(Event::Copied(clip::Copied { data, src: o.src, title: o.title, empreinte }))
+        }
         Ok(None) => {}
         Err(clip::Occupe) if reste == 0 => send(Event::NonLue),
         Err(clip::Occupe) => {

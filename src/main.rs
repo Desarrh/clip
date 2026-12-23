@@ -85,6 +85,10 @@ struct Runner {
     /// fenêtre rapide et son contexte egui : rien n'existe tant qu'elle est fermée
     rapide: Option<(Gfx, egui::Context)>,
     vignettes: Vec<epingle::Vignette>,
+    /// « Capture dans 3 s » : le chiffre montré, quand figer l'écran, secondes affichées
+    compte: Option<(Option<epingle::Vignette>, Instant, u64)>,
+    /// place donnée à la fenêtre à son ouverture : ce que l'utilisateur en change est retenu
+    posee: Option<(String, [i32; 5])>,
     trace_fait: bool,
     cree_a: Instant,
     /// nouvelle version essayée : à confirmer après la première image (ou au démarrage caché)
@@ -181,6 +185,13 @@ fn work_area(actif: bool) -> (i32, i32, i32, i32) {
     }
 }
 
+/// Place retenue, ramenée entière dans la zone de travail (l'écran a pu changer de taille).
+fn rentrer(p: [i32; 5], (x, y, w, h): (i32, i32, i32, i32)) -> [i32; 5] {
+    let (pw, ph) = (p[2].clamp(300, w.max(300)), p[3].clamp(200, h.max(200)));
+    // au moins le titre et la moitié de la fenêtre à l'écran
+    [p[0].clamp(x - pw / 2, x + w - pw / 2), p[1].clamp(y, y + h - ph / 2), pw, ph, p[4]]
+}
+
 /// Ctrl+V, Maj+Inser ou la touche Coller.
 fn touche_coller(logique: &winit::keyboard::Key, physique: &winit::keyboard::PhysicalKey, m: winit::keyboard::ModifiersState) -> bool {
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
@@ -236,6 +247,7 @@ impl Runner {
         ctx.set_request_repaint_callback(move |i| {
             let _ = p.send_event(UserEvent::RapideImage(Instant::now() + i.delay));
         });
+        a.attendre_base();
         a.ouvrir_rapide(&ctx);
         let hwnd = hwnd_of(&window);
         if let Ok(mut o) = watch::OWN.lock() {
@@ -287,8 +299,15 @@ impl Runner {
         let _ = buf.present();
         let fermer = app.rapide.as_ref().is_none_or(|r| r.fermer);
         let coller = std::mem::take(&mut app.out.coller);
+        let snippet = app.out.snippet.take();
         if fermer {
             self.fermer_rapide();
+        }
+        if let Some(id) = snippet {
+            self.show(true);
+            if let Some(a) = self.app.as_mut() {
+                a.remplir_snippet(id);
+            }
         }
         if coller {
             self.coller(std::time::Duration::ZERO);
@@ -487,6 +506,7 @@ impl Runner {
     }
 
     fn hide(&mut self) {
+        self.retenir_place();
         if let Some(a) = self.app.as_mut() {
             a.oublier_supprimees();
         }
@@ -496,6 +516,15 @@ impl Runner {
             }
         }
         self.voir(false);
+        if let (Some(a), Some(g)) = (self.app.as_mut().filter(|a| !a.editing() && !socle::testmode::enabled()), &self.gfx) {
+            a.cachee();
+            // le moteur ne rend les textures qu'à l'image suivante, et Windows n'en demande plus : une image vide
+            let mut out = self.ctx.run_ui(egui::RawInput::default(), |_| {});
+            if let Ok(mut r) = g.renderer.try_borrow_mut() {
+                r.render(&mut BufferMutRef::new(&mut [[0u8; 4]], 1, 1), &[], &out.textures_delta, 1.0);
+            }
+            out.textures_delta.clear();
+        }
     }
 
     fn voir(&mut self, oui: bool) {
@@ -517,8 +546,37 @@ impl Runner {
         // captures de test au cadrage des maquettes : `MEMOIRE_TAILLE=1600x1000` (pixels)
         let taille = std::env::var("MEMOIRE_TAILLE").ok().filter(|_| socle::testmode::enabled());
         let (cw, ch) = taille.as_deref().and_then(|t| t.split_once('x')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or((cw, ch));
-        let _ = g.window.request_inner_size(PhysicalSize::new(cw as u32, ch as u32));
-        g.window.set_outer_position(PhysicalPosition::new(x + (w - cw as i32) / 2, y + (h - ch as i32) / 3));
+        let mut r = [x + (w - cw as i32) / 2, y + (h - ch as i32) / 3, cw as i32, ch as i32, 0];
+        self.posee = None;
+        if content.is_none() && !socle::testmode::enabled() {
+            // telle qu'on l'a laissée sur cet écran, ramenée dans ses bords
+            let ecran = format!("{x},{y} {w}x{h}");
+            if let Some(p) = self.app.as_ref().and_then(|a| a.s.places.get(&ecran)) {
+                r = rentrer(*p, (x, y, w, h));
+            }
+            self.posee = Some((ecran, r));
+        }
+        if g.window.is_maximized() != (r[4] != 0) {
+            g.window.set_maximized(r[4] != 0);
+        }
+        if r[4] == 0 {
+            let _ = g.window.request_inner_size(PhysicalSize::new(r[2] as u32, r[3] as u32));
+            g.window.set_outer_position(PhysicalPosition::new(r[0], r[1]));
+        }
+    }
+
+    /// La fenêtre se cache : retient sa place si l'utilisateur l'a changée.
+    fn retenir_place(&mut self) {
+        let (Some((ecran, posee)), Some(g), Some(a)) = (self.posee.take(), &self.gfx, self.app.as_mut()) else { return };
+        if g.window.is_minimized() == Some(true) {
+            return;
+        }
+        let (Ok(p), t) = (g.window.outer_position(), g.window.inner_size()) else { return };
+        let grande = g.window.is_maximized();
+        let r = if grande { [posee[0], posee[1], posee[2], posee[3], 1] } else { [p.x, p.y, t.width as i32, t.height as i32, 0] };
+        if r.iter().zip(&posee).any(|(a, b)| (a - b).abs() > 2 || grande != (posee[4] != 0)) {
+            a.retenir_place(ecran, r);
+        }
     }
 
     fn show(&mut self, history: bool) {
@@ -545,9 +603,37 @@ impl Runner {
         self.shown_at = Instant::now();
     }
 
+    /// Compte à rebours d'une capture : 3, 2, 1, puis l'écran est figé. Rend l'heure du prochain changement.
+    fn rebours(&mut self, el: &ActiveEventLoop) -> Option<Instant> {
+        let (v, fin, vu) = self.compte.as_mut()?;
+        let reste = fin.saturating_duration_since(Instant::now()).as_millis() as u64;
+        // le chiffre part un peu avant : il ne doit pas être sur l'image (et reste caché aux captures)
+        if reste <= 150 {
+            self.compte = None;
+            self.figer(reste);
+            return None;
+        }
+        let n = reste.div_ceil(1000);
+        if n != *vu {
+            *vu = n;
+            let zone = work_area(false);
+            let (a, g) = (self.app.as_ref()?, self.gfx.as_ref()?);
+            let (fond, encre, bord) = a.couleurs_vignette();
+            let img = epingle::image_de_chiffre(n, fond, encre, g.window.scale_factor() as f32);
+            match v {
+                Some(v) => v.montrer(img),
+                None => *v = epingle::Vignette::nouvelle(el, img, bord, zone, 0, true),
+            }
+        }
+        Some(*fin - std::time::Duration::from_millis(((n - 1) * 1000).max(150)))
+    }
+
     /// Capture : on cache la fenêtre, on fige l'écran puis l'overlay de sélection tourne sur son thread.
     /// `delai` : 3 s avant de figer l'écran, le temps d'ouvrir un menu.
     fn start_capture(&mut self, delai: bool) {
+        if self.compte.take().is_some() && delai {
+            return; // second appui : annulée
+        }
         if self.capturing || socle::testmode::enabled() {
             return;
         }
@@ -556,11 +642,20 @@ impl Runner {
         }
         let was_visible = self.visible;
         self.hide();
+        if delai {
+            // le chiffre est créé dans la boucle d'événements (`about_to_wait`)
+            self.compte = Some((None, Instant::now() + std::time::Duration::from_secs(3), 0));
+            return;
+        }
+        self.figer(if was_visible { 250 } else { 0 });
+    }
+
+    /// Fige l'écran dans `ms`, puis laisse choisir la zone.
+    fn figer(&mut self, ms: u64) {
         self.capturing = true;
         let p = self.proxy.clone();
         std::thread::spawn(move || {
             // laisser à Windows le temps d'effacer notre fenêtre (animation de fermeture comprise)
-            let ms = if delai { 3000 } else if was_visible { 250 } else { 0 };
             std::thread::sleep(std::time::Duration::from_millis(ms));
             let shot = match capture::grab() {
                 Ok(f) => capture::select(&f, capture::Mode::Region),
@@ -646,6 +741,14 @@ impl ApplicationHandler<UserEvent> for Runner {
     }
 
     fn window_event(&mut self, _el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(v) = self.compte.as_mut().and_then(|c| c.0.as_mut()).filter(|v| v.id() == id) {
+            if matches!(event, WindowEvent::MouseInput { .. }) {
+                self.compte = None; // un clic sur le chiffre annule
+            } else if matches!(event, WindowEvent::RedrawRequested) {
+                v.evenement(&event);
+            }
+            return;
+        }
         if let Some(i) = self.vignettes.iter().position(|v| v.id() == id) {
             if self.vignettes[i].evenement(&event) {
                 self.vignettes.remove(i);
@@ -843,6 +946,9 @@ impl ApplicationHandler<UserEvent> for Runner {
                 if let Some(a) = self.app.as_mut() {
                     a.on_job(j);
                 }
+                if self.app.as_ref().is_some_and(|a| a.out.coller) {
+                    self.after_frame(); // l'image à coller est prête
+                }
                 if has {
                     self.after_frame();
                     self.focus();
@@ -859,6 +965,7 @@ impl ApplicationHandler<UserEvent> for Runner {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let t_compte = self.rebours(el);
         let images = self.app.as_mut().map(|a| std::mem::take(&mut a.out.epingler)).unwrap_or_default();
         if !images.is_empty() {
             self.epingler(el, images);
@@ -880,11 +987,11 @@ impl ApplicationHandler<UserEvent> for Runner {
         let mut t_app = None;
         if let Some(a) = self.app.as_mut().filter(|_| !socle::testmode::enabled()) {
             if a.echeance() <= Instant::now() {
-                a.entretenir();
+                a.reveil();
             }
             t_app = Some(a.echeance());
         }
-        let t_maj = cache.then(|| self.maj_cache + MAJ_CACHE).into_iter().chain(t_app).min();
+        let t_maj = cache.then(|| self.maj_cache + MAJ_CACHE).into_iter().chain(t_app).chain(t_compte).min();
         let fin = |t: Option<Instant>| match (t, t_maj) {
             (Some(a), Some(b)) => ControlFlow::WaitUntil(a.min(b)),
             (Some(a), None) | (None, Some(a)) => ControlFlow::WaitUntil(a),
@@ -1050,7 +1157,7 @@ fn main() {
     ctx.set_request_repaint_callback(move |info| {
         let _ = p2.send_event(UserEvent::RepaintAt(Instant::now() + info.delay));
     });
-    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, mods: Default::default(), collage: false, suites: 0, rapide: None, vignettes: Vec::new(), trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
+    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, mods: Default::default(), collage: false, suites: 0, rapide: None, vignettes: Vec::new(), compte: None, posee: None, trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
     let _ = event_loop.run_app(&mut runner);
 }
 

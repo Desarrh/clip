@@ -11,6 +11,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect
 use socle::icons::{self, Icon};
 use socle::theme::{self, Palette, anim, hex};
 use socle::tr;
+use std::rc::Rc;
 
 /// Marge gauche et droite du contenu.
 const MARGE: f32 = 40.0;
@@ -20,6 +21,14 @@ const ECART: f32 = 14.0;
 const COLONNE: f32 = 240.0;
 /// Haut des cartes (sous le titre de section), depuis le haut de la fenêtre.
 const HAUT_CARTES: f32 = 230.0;
+
+/// Placement des cartes : rectangles relatifs, titres de jours (y, jour), hauteur totale.
+pub(super) struct Places {
+    cle: [f32; 4],
+    cartes: Vec<Rect>,
+    titres: Vec<(f32, chrono::NaiveDate)>,
+    total: f32,
+}
 
 /// Éditeur des raccourcis (état de la saisie en cours).
 fn id_raccourcis() -> Id {
@@ -130,7 +139,58 @@ fn bouton(ui: &mut Ui, p: &Palette, ic: Icon, label: &str, principal: bool, acti
     resp.on_hover_text(label)
 }
 
+/// Une ligne du menu d'une carte : icône, nom, touche.
+fn ligne_menu(ui: &mut Ui, p: &Palette, ic: Icon, nom: &str, touche: &str) -> bool {
+    let g = ui.painter().layout_no_wrap(nom.into(), f(13.5), p.text);
+    let k = ui.painter().layout_no_wrap(socle::i18n::keys(touche), f(11.5), p.muted);
+    let (r, resp) = ui.allocate_exact_size(vec2((g.size().x + k.size().x + 72.0).max(230.0), 30.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, cr(6.0), p.hover_bg);
+    }
+    icone(ui, pos2(r.left() + 18.0, r.center().y), 15.0, ic, p.accent);
+    ui.painter().galley(pos2(r.left() + 36.0, r.center().y - g.size().y / 2.0), g, p.text);
+    ui.painter().galley(pos2(r.right() - 12.0 - k.size().x, r.center().y - k.size().y / 2.0), k, p.muted);
+    if resp.clicked() {
+        ui.close();
+    }
+    resp.clicked()
+}
+
 impl App {
+    /// Clic droit sur une carte : six lignes au plus.
+    fn menu_carte(&self, ui: &mut Ui, id: u64) -> Option<&'static str> {
+        let e = self.store.as_ref()?.get(id)?;
+        let p = self.opaque;
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let mut v = vec![("copier", Icon::Copy, tr!("Copier").to_string(), "Ctrl+C")];
+        if self.s.coller_direct {
+            v.insert(0, ("coller", Icon::Check, tr!("Coller").into(), "Entrée"));
+        }
+        if self.multi.len() < 2 {
+            if e.masquee() {
+                v.push(("reveler", Icon::Eye, if self.revealed.contains(&id) { tr!("Masquer").into() } else { tr!("Révéler").into() }, "Ctrl+R"));
+            } else if e.kind == Kind::Image {
+                v.push(("enregistrer", Icon::Save, tr!("Enregistrer en PNG").into(), "Ctrl+S"));
+            } else if super::ouvrable(e).is_some() {
+                v.push(("ouvrir", Icon::Open, tr!("Ouvrir").into(), "Ctrl+Entrée"));
+            } else {
+                v.push(("corriger", Icon::Edit, tr!("Corriger le texte").into(), "F2"));
+            }
+            v.push(("epingler", Icon::Pin, if e.pinned { tr!("Désépingler").into() } else { tr!("Épingler").into() }, "Ctrl+P"));
+            if !e.src.is_empty() && e.src != "Capture" {
+                v.push(("ignorer", Icon::Block, tr!("Ne plus garder depuis {a}", a = src_label(&e.src)), ""));
+            }
+        }
+        v.push(("supprimer", Icon::Trash, tr!("Supprimer").into(), "Suppr"));
+        let mut choisi = None;
+        for (cmd, ic, nom, touche) in v {
+            if ligne_menu(ui, &p, ic, &nom, touche) {
+                choisi = Some(cmd);
+            }
+        }
+        choisi
+    }
+
     fn tons(&self) -> Tons {
         let p = &self.pal;
         let o = &self.opaque;
@@ -164,11 +224,12 @@ impl App {
     pub(super) fn draw_history(&mut self, root: &mut Ui) {
         let ctx = &root.ctx().clone();
         self.refresh();
-        let cmds = self.commands();
         let op = self.opaque;
         if self.palette.handle_shortcut(ctx) {
             self.focus_search = false;
         }
+        // la liste des commandes n'est faite que si on la regarde
+        let cmds = if self.palette.is_open() || self.help { self.commands() } else { Vec::new() };
         if let Some(id) = self.palette.show(ctx, &op, &cmds) {
             self.run_command(&id);
             self.focus_search = true;
@@ -227,7 +288,7 @@ impl App {
         // Capture (seul aplat d'accent de l'en-tête), puis Réglages
         let g = ui.painter().layout_no_wrap(tr!("Capture").into(), fb(13.0), p.on_accent);
         let cap = Rect::from_min_size(pos2(rx - g.size().x - 62.0, s.top() + 30.0), vec2(g.size().x + 62.0, 38.0));
-        let rc = ui.interact(cap, Id::unique("capture"), Sense::click()).on_hover_text(socle::i18n::keys(&self.s.raccourci_capture));
+        let rc = ui.interact(cap, Id::unique("capture"), Sense::click()).on_hover_text(format!("{}  ·  {}", socle::i18n::keys(&self.s.raccourci_capture), tr!("puis D : même zone")));
         ui.painter().rect_filled(cap, cr(19.0), p.accent);
         anim::fond(ui, cap, &rc, false, Color32::WHITE.gamma_multiply(0.12), Color32::WHITE.gamma_multiply(0.12), cr(19.0));
         icone(ui, pos2(cap.left() + 22.0, cap.center().y), 16.0, Icon::Camera, p.on_accent);
@@ -436,27 +497,17 @@ impl App {
         // une recherche est rangée par pertinence, les épinglés par jour
         let groupe = self.query.trim().is_empty() && self.filter == 5;
         let auj = chrono::Local::now().date_naive();
-        // placement : (rect relatif, index du résultat), et titres de section
-        let mut places: Vec<Rect> = vec![Rect::NOTHING; self.results.len()];
-        let mut titres = Vec::new();
-        let mut y = 0.0;
-        for &(d, a, b) in &self.sections {
-            if groupe {
-                titres.push((y, d));
-                y += 26.0;
-            }
-            let hauts: Vec<f32> = self.infos[a..b].iter().map(|i| self.haut_carte(i.0, i.1)).collect();
-            let (pos, total) = cartes::colonnes(&hauts, n, ecart);
-            for (k, (c, cy)) in pos.into_iter().enumerate() {
-                places[a + k] = Rect::from_min_size(pos2(c as f32 * (cw + ecart), y + cy), vec2(cw, hauts[k]));
-            }
-            y += total + 24.0;
-        }
-        let total = (y - 24.0).max(0.0) + 12.0;
+        let cle = [w, n as f32, ecart, self.hab.apparence.taille_texte];
+        let deja = self.places.clone().filter(|p| p.cle == cle);
+        let pl = deja.unwrap_or_else(|| Rc::new(self.placer(cle, cw, groupe)));
+        self.places = Some(pl.clone());
+        let Places { cartes: places, titres, total, .. } = &*pl;
+        let total = *total;
         let mut clic = None;
         let mut double = None;
         let mut glisse = None;
         let mut agrandir = None;
+        let mut menu = None;
         let mods = ui.input(|i| i.modifiers);
         let defile = std::mem::take(&mut self.scroll_to_sel);
         egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("fil", self.results_key.3, self.filter)).show(ui, |ui| {
@@ -466,7 +517,7 @@ impl App {
             if let Some(r) = places.get(self.sel).map(|r| r.translate(o)).filter(|r| defile && !ui.clip_rect().contains_rect(*r)) {
                 ui.scroll_to_rect(r, None);
             }
-            for (ty, d) in &titres {
+            for (ty, d) in titres {
                 let r = texte(ui, pos2(zone.left(), zone.top() + ty + 6.0), Align2::LEFT_CENTER, &cartes::titre_jour(*d, auj).to_uppercase(), fb(11.0), t.discret);
                 if self.hab.avec_image() {
                     self.hab.marquer(ui.ctx(), r.expand2(vec2(8.0, 4.0)).intersect(ui.clip_rect()), 4.0);
@@ -500,6 +551,13 @@ impl App {
                     agrandir = Some(i);
                     continue;
                 }
+                if resp.secondary_clicked() {
+                    self.sel = i;
+                    if !self.multi.contains(&id) {
+                        self.multi.clear();
+                    }
+                }
+                resp.context_menu(|ui| menu = self.menu_carte(ui, id).or(menu));
                 if self.infos[i].0 == Genre::Secret && !self.revealed.contains(&id) {
                     resp.clone().on_hover_text(tr!("Révéler : Ctrl+R"));
                 }
@@ -514,6 +572,9 @@ impl App {
                 }
             }
         });
+        if let Some(c) = menu {
+            self.run_command(c);
+        }
         if let Some(i) = agrandir {
             self.sel = i;
             self.multi.clear();
@@ -548,6 +609,26 @@ impl App {
             self.sel = i;
             self.run_command("copier");
         }
+    }
+
+    fn placer(&self, cle: [f32; 4], cw: f32, groupe: bool) -> Places {
+        let [_, n, ecart, _] = cle;
+        let mut p = Places { cle, cartes: vec![Rect::NOTHING; self.results.len()], titres: Vec::new(), total: 0.0 };
+        let mut y = 0.0;
+        for &(d, a, b) in &self.sections {
+            if groupe {
+                p.titres.push((y, d));
+                y += 26.0;
+            }
+            let hauts: Vec<f32> = self.infos[a..b].iter().map(|i| self.haut_carte(i.0, i.1)).collect();
+            let (pos, total) = cartes::colonnes(&hauts, n as usize, ecart);
+            for (k, (c, cy)) in pos.into_iter().enumerate() {
+                p.cartes[a + k] = Rect::from_min_size(pos2(c as f32 * (cw + ecart), y + cy), vec2(cw, hauts[k]));
+            }
+            y += total + 24.0;
+        }
+        p.total = (y - 24.0).max(0.0) + 12.0;
+        p
     }
 
     /// L'historique n'a pas pu s'ouvrir : pourquoi, et de quoi en sortir. Rien n'est effacé.
@@ -696,6 +777,7 @@ impl App {
             }
             Genre::Image => {
                 let ir = Rect::from_min_size(body.min, vec2(body.width(), 124.0));
+                self.thumbs_vues.insert(e.id, self.image_n);
                 let thumb = if let Some(t) = self.thumbs.get(&e.id) {
                     t.clone()
                 } else {
@@ -847,6 +929,21 @@ impl App {
     }
 
     pub(super) fn keys(&mut self, ctx: &egui::Context) {
+        if self.corrige.is_some() {
+            // le texte garde ses touches ; Ctrl+Entrée colle, Échap abandonne
+            let (fini, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::COMMAND, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+            if fini {
+                self.corrige_fini(true);
+            } else if esc {
+                self.corrige = None;
+            }
+            return;
+        }
+        for (m, k, c) in [(Modifiers::COMMAND, Key::Enter, "ouvrir"), (Modifiers::COMMAND, Key::S, "enregistrer"), (Modifiers::NONE, Key::F2, "corriger")] {
+            if ctx.input_mut(|i| i.consume_key(m, k)) {
+                self.run_command(c);
+            }
+        }
         let n = self.results.len();
         let vide = self.query.is_empty();
         // Suppr appartient au champ de recherche tant qu'il contient du texte
@@ -977,6 +1074,9 @@ impl App {
             self.detail = false;
             return;
         };
+        if self.corrige.as_ref().is_some_and(|c| c.0 != e.id) {
+            self.corrige = None;
+        }
         let op = self.opaque;
         let ecran = ctx.content_rect();
         let fond = egui::Area::new(Id::unique("detail-fond")).order(egui::Order::Middle).fixed_pos(ecran.min).fade_in(false).show(ctx, |ui| {
@@ -984,7 +1084,7 @@ impl App {
             ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(if op.dark { 140 } else { 90 }));
             resp.clicked()
         });
-        if fond.inner {
+        if fond.inner && self.corrige.is_none() {
             self.detail = false;
             return;
         }
@@ -1046,6 +1146,21 @@ impl App {
                 ui.add_space(20.0);
                 ui.label(egui::RichText::new("••••••••••••••••").size(16.0).color(p.muted));
             }
+            _ if self.corrige.is_some() => {
+                let t = 18.0 * self.hab.apparence.taille_texte;
+                let police = if matches!(g, Genre::Commande | Genre::Json) { mono(t - 2.0) } else { f(t) };
+                egui::Frame::new().fill(p.code).stroke(Stroke::new(1.0, p.accent)).corner_radius(cr(14.0)).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    egui::ScrollArea::vertical().id_salt("detail-corrige").auto_shrink([false, false]).show(ui, |ui| {
+                        if let Some((_, texte)) = self.corrige.as_mut() {
+                            let r = ui.add(egui::TextEdit::multiline(texte).id(Id::unique("corrige")).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(f32::INFINITY).font(police).text_color(p.text).lock_focus(true));
+                            if ui.memory(|m| m.focused().is_none()) {
+                                r.request_focus();
+                            }
+                        }
+                    });
+                });
+            }
             _ => {
                 egui::Frame::new().fill(p.code).corner_radius(cr(14.0)).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -1065,6 +1180,16 @@ impl App {
         let mut cmd = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(ar).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            if self.corrige.is_some() {
+                let (coller, copier) = (bouton(ui, &p, Icon::Check, tr!("Coller"), true, false).on_hover_text(socle::i18n::keys("Ctrl+Entrée")).clicked(), bouton(ui, &p, Icon::Copy, tr!("Copier"), false, false).clicked());
+                if bouton(ui, &p, Icon::Close, tr!("Annuler (Échap)"), false, false).clicked() {
+                    self.corrige = None;
+                }
+                if coller || copier {
+                    self.corrige_fini(coller);
+                }
+                return;
+            }
             let multi = self.multi.len() > 1;
             if bouton(ui, &p, Icon::Copy, if multi { tr!("Copier la sélection") } else { tr!("Copier") }, true, false).clicked() {
                 cmd = Some("copier");
@@ -1079,6 +1204,15 @@ impl App {
                         }
                     }
                 });
+            }
+            if e.kind == Kind::Text && (!e.masquee() || revele) && bouton(ui, &p, Icon::Edit, tr!("Corriger le texte (F2)"), false, false).clicked() {
+                cmd = Some("corriger");
+            }
+            if super::ouvrable(e).is_some() && bouton(ui, &p, Icon::Open, tr!("Ouvrir (Ctrl+Entrée)"), false, false).clicked() {
+                cmd = Some("ouvrir");
+            }
+            if e.kind == Kind::Image && bouton(ui, &p, Icon::Save, tr!("Enregistrer (Ctrl+S)"), false, false).clicked() {
+                cmd = Some("enregistrer");
             }
             if e.kind == Kind::Image && bouton(ui, &p, Icon::Edit, tr!("Annoter"), false, false).clicked() {
                 cmd = Some("annoter");
@@ -1277,10 +1411,68 @@ impl App {
             self.basculer_partages();
         }
         ui.add_space(14.0);
+        self.reglages_garde(ui, op);
+        ui.add_space(14.0);
         self.raccourcis(ui, op);
         // captures : bas de la colonne
         if socle::testmode::enabled() && std::env::var_os("MEMOIRE_DEFILER").is_some() {
             ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+        }
+    }
+
+    /// Combien de temps garder, et les applis dont on ne garde rien. Pris en compte au prochain ménage
+    /// (une fois par jour) : un choix fait par erreur ne supprime rien sur-le-champ.
+    fn reglages_garde(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.label(egui::RichText::new(tr!("Durée de garde")).size(theme::taille::TITRE).strong());
+        ui.add_space(4.0);
+        let duree = |j: i64| match j {
+            7 => tr!("1 semaine").to_string(),
+            31 => tr!("1 mois").into(),
+            92 => tr!("3 mois").into(),
+            183 => tr!("6 mois").into(),
+            366 => tr!("1 an").into(),
+            j if j >= 36_500 => tr!("Toujours").into(),
+            j => tr!("{n} jour|{n} jours", n = j),
+        };
+        let place = |m: u64| if m % 1024 == 0 { tr!("{n} Go", n = m / 1024) } else { tr!("{n} Mo", n = m) };
+        let s = &mut self.s;
+        let mut change = false;
+        egui::Grid::new("garde").num_columns(2).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
+            for (nom, v) in [(tr!("Textes"), &mut s.jours_texte), (tr!("Images"), &mut s.jours_images)] {
+                ui.label(nom);
+                egui::ComboBox::from_id_salt(nom).selected_text(duree(*v)).show_ui(ui, |ui| {
+                    for j in [7, 31, 92, 183, 366, 36_500] {
+                        change |= ui.selectable_value(v, j, duree(j)).changed();
+                    }
+                });
+                ui.end_row();
+            }
+            ui.label(tr!("Place des images"));
+            egui::ComboBox::from_id_salt("place").selected_text(place(s.limite_mo)).show_ui(ui, |ui| {
+                for m in [512, 1024, 2048, 5120, 10_240] {
+                    change |= ui.selectable_value(&mut s.limite_mo, m, place(m)).changed();
+                }
+            });
+            ui.end_row();
+        });
+        if !s.apps_exclues.is_empty() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(tr!("Applis ignorées")).color(p.muted));
+            let mut retirer = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, a) in s.apps_exclues.iter().enumerate() {
+                    if ui.button(format!("{}  ✕", src_label(a))).on_hover_text(tr!("Garder à nouveau")).clicked() {
+                        retirer = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = retirer {
+                s.apps_exclues.remove(i);
+                change = true;
+            }
+        }
+        if change {
+            self.saver.touch();
         }
     }
 

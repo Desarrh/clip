@@ -18,6 +18,8 @@ pub struct Copied {
     pub src: String,
     /// titre de la fenêtre au premier plan (détection de la navigation privée)
     pub title: String,
+    /// `store::hash_image` d'une image, déjà calculée par la veille (0 : à calculer)
+    pub empreinte: u64,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -277,14 +279,14 @@ pub fn write(hwnd: HWND, data: &Data, secret: bool) -> Result<(), String> {
 }
 
 #[cfg(test)]
-thread_local! {
-    /// essais : ce qui serait parti dans le presse-papiers (format, octets, secret)
-    pub static ECRIT: std::cell::RefCell<Vec<(u32, Vec<u8>, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+pub type Ecrit = Vec<(u32, Vec<u8>, bool)>;
+/// essais : ce qui serait parti dans le presse-papiers (format, octets, secret), par fenêtre de l'essai
+#[cfg(test)]
+pub static ECRIT: std::sync::Mutex<std::collections::BTreeMap<isize, Ecrit>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn ecrire(hwnd: HWND, parts: impl FnOnce() -> Vec<(u32, Vec<u8>)>, secret: bool) -> Result<(), String> {
     #[cfg(test)]
-    ECRIT.with(|e| *e.borrow_mut() = parts().into_iter().map(|(f, b)| (f, b, secret)).collect());
+    ECRIT.lock().unwrap().insert(hwnd as isize, parts().into_iter().map(|(f, b)| (f, b, secret)).collect());
     // essais : jamais le vrai presse-papiers de l'utilisateur
     #[cfg(test)]
     let parts = Vec::<(u32, Vec<u8>)>::new;

@@ -1,7 +1,7 @@
 //! Éditeur de capture : outils d'annotation, marques qu'on reprend et déplace, texte saisi sur place.
 
 use super::{App, Job, captures_dir, now};
-use crate::annotate::{self, Mark, Tool};
+use crate::annotate::{self, Encre, Mark, Tool};
 use crate::capture::Shot;
 use crate::clip;
 use crate::store::{self, Entry, Kind};
@@ -21,12 +21,22 @@ enum Fin {
     Garder,
 }
 
+/// Capture terminée : pixels finaux et ce qu'il en reste à faire.
+pub(super) struct Rendue {
+    px: super::fond::Pixels,
+    hash: u64,
+    connue: Option<u64>,
+    png: Option<PathBuf>,
+    copie: Result<(), String>,
+}
+
 struct Saisie {
     /// marque modifiée, ou nouvelle (`None`)
     i: Option<usize>,
     texte: String,
     pos: Pos2,
     focus: bool,
+    encre: Encre,
 }
 
 pub struct Editor {
@@ -37,12 +47,14 @@ pub struct Editor {
     h: u32,
     pub(super) marks: Vec<Mark>,
     pub(super) tool: Tool,
+    /// couleur et épaisseur des prochaines marques
+    pub(super) encre: Encre,
     pub(super) sel: Option<usize>,
     drag: Option<Pos2>,
     /// marque en cours de déplacement : où elle était
     deplace: Option<Mark>,
     saisie: Option<Saisie>,
-    annuler: Vec<Vec<Mark>>,
+    pub(super) annuler: Vec<Vec<Mark>>,
     refaire: Vec<Vec<Mark>>,
     /// flous et surlignages déjà dans la texture
     poses: Vec<Mark>,
@@ -56,6 +68,26 @@ impl Editor {
         self.refaire.clear();
     }
 
+    /// Nouvelle couleur ou épaisseur : pour la marque choisie, le texte en cours, et les suivantes.
+    pub(super) fn changer_encre(&mut self, ctx: &egui::Context, e: Encre) {
+        self.encre = e;
+        if let Some(s) = self.saisie.as_mut() {
+            s.encre = e;
+        } else if let Some(i) = self.sel.filter(|i| self.marks[*i].encre != e) {
+            // un seul retour en arrière pour tout un tour de molette
+            let suite = self.annuler.last().is_some_and(|v| v.len() == self.marks.len() && v.iter().zip(&self.marks).enumerate().all(|(j, (a, b))| if i == j { a.encre != b.encre && a.a == b.a } else { a == b }));
+            if !suite {
+                self.retenir();
+            }
+            let corps = annotate::corps(self.w, self.h) * e.k;
+            let m = &mut self.marks[i];
+            m.encre = e;
+            if m.tool == Tool::Texte {
+                m.b = m.a + annotate::taille_texte(ctx, &m.texte, corps);
+            }
+        }
+    }
+
     fn valider_texte(&mut self, ctx: &egui::Context) {
         let Some(s) = self.saisie.take() else { return };
         let t = s.texte.trim_end().to_string();
@@ -63,8 +95,8 @@ impl Editor {
             return;
         }
         self.retenir();
-        let b = s.pos + annotate::taille_texte(ctx, &t, annotate::corps(self.w, self.h));
-        let m = Mark { tool: Tool::Texte, a: s.pos, b, texte: t };
+        let b = s.pos + annotate::taille_texte(ctx, &t, annotate::corps(self.w, self.h) * s.encre.k);
+        let m = Mark { tool: Tool::Texte, a: s.pos, b, texte: t, encre: s.encre };
         match s.i {
             Some(i) if m.texte.is_empty() => {
                 self.marks.remove(i);
@@ -127,8 +159,8 @@ impl App {
         let Some(ed) = self.editor.as_mut() else { return };
         let k = ed.w as f32 / 960.0;
         let p = |x: f32, y: f32| pos2(x * k, y * k);
-        let m = |tool, a, b| Mark { tool, a, b, texte: String::new() };
-        let texte = |t: &str, a: Pos2| Mark { tool: Tool::Texte, a, b: a + annotate::taille_texte(&ctx, t, annotate::corps(ed.w, ed.h)), texte: t.into() };
+        let m = |tool, a, b| Mark { tool, a, b, texte: String::new(), encre: Encre::default() };
+        let texte = |t: &str, a: Pos2| Mark { tool: Tool::Texte, a, b: a + annotate::taille_texte(&ctx, t, annotate::corps(ed.w, ed.h)), texte: t.into(), encre: Encre::default() };
         ed.marks = vec![
             m(Tool::Surligneur, p(150.0, 312.0), p(540.0, 374.0)),
             m(Tool::Blur, p(150.0, 404.0), p(430.0, 468.0)),
@@ -149,7 +181,7 @@ impl App {
         let tex = self.ctx.load_texture("capture", img, egui::TextureOptions::LINEAR);
         // fenêtre à la taille de l'image (bornée par la boucle principale à l'écran)
         self.out.resize = Some(vec2(shot.w as f32, shot.h as f32));
-        self.editor = Some(Editor { origine, base: shot.rgba, w: shot.w, h: shot.h, marks: Vec::new(), tool: Tool::Arrow, sel: None, drag: None, deplace: None, saisie: None, annuler: Vec::new(), refaire: Vec::new(), poses: Vec::new(), tex });
+        self.editor = Some(Editor { origine, base: shot.rgba, w: shot.w, h: shot.h, marks: Vec::new(), tool: Tool::Arrow, encre: self.s.encre, sel: None, drag: None, deplace: None, saisie: None, annuler: Vec::new(), refaire: Vec::new(), poses: Vec::new(), tex });
     }
 
     pub(super) fn draw_editor(&mut self, root: &mut egui::Ui) {
@@ -182,8 +214,9 @@ impl App {
         }
         let mut qr = false;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg).inner_margin(8)).show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            // passe à la ligne si la fenêtre est étroite
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 for (t, _) in OUTILS {
                     let look = if ed.tool == t { Look::active(&pal) } else { Look::tool(&pal) };
                     let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
@@ -196,7 +229,19 @@ impl App {
                         ed.sel = None;
                     }
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                // couleur des prochaines marques, ou de celle qu'on a choisie
+                for (i, c) in annotate::COULEURS.into_iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(22.0, 32.0), Sense::click());
+                    ui.painter().circle_filled(r.center(), 6.5, c);
+                    if ed.encre.couleur == i {
+                        ui.painter().circle_stroke(r.center(), 9.0, Stroke::new(1.5, pal.text));
+                    }
+                    if resp.on_hover_text(tr!("Couleur (molette : épaisseur)")).clicked() {
+                        ed.changer_encre(ui.ctx(), Encre { couleur: i, ..ed.encre });
+                    }
+                }
+                ui.add_space(6.0);
                 undo |= icons::button(ui, Icon::Undo, 32.0, Look::tool(&pal), tr!("Annuler (Ctrl+Z)")).clicked();
                 qr |= icons::button(ui, Icon::Search, 32.0, Look::tool(&pal), tr!("Lire le QR code")).clicked();
                 epingle |= icons::button(ui, Icon::Mini, 32.0, Look::tool(&pal), tr!("Épingler à l'écran (P)")).clicked();
@@ -221,7 +266,7 @@ impl App {
                 // double-clic sur un texte : le modifier, quel que soit l'outil choisi
                 if let Some(i) = annotate::sous(&ed.marks, q, tol, ep).filter(|&i| ed.marks[i].tool == Tool::Texte) {
                     (ed.drag, ed.deplace) = (None, None);
-                    ed.saisie = Some(Saisie { i: Some(i), texte: ed.marks[i].texte.clone(), pos: ed.marks[i].a, focus: true });
+                    ed.saisie = Some(Saisie { i: Some(i), texte: ed.marks[i].texte.clone(), pos: ed.marks[i].a, focus: true, encre: ed.marks[i].encre });
                 }
             } else if let (true, Some(q)) = (presse, ptr) {
                 if ed.saisie.is_some() {
@@ -234,12 +279,12 @@ impl App {
                             ed.drag = ed.sel.map(|_| q);
                         }
                         Tool::Texte => {
-                            let pos = q - vec2(0.0, annotate::corps(ed.w, ed.h) * 0.6);
-                            ed.saisie = Some(Saisie { i: None, texte: String::new(), pos, focus: true });
+                            let pos = q - vec2(0.0, annotate::corps(ed.w, ed.h) * ed.encre.k * 0.6);
+                            ed.saisie = Some(Saisie { i: None, texte: String::new(), pos, focus: true, encre: ed.encre });
                         }
                         Tool::Numero => {
                             ed.retenir();
-                            ed.marks.push(Mark { tool: Tool::Numero, a: q, b: q, texte: String::new() });
+                            ed.marks.push(Mark { tool: Tool::Numero, a: q, b: q, texte: String::new(), encre: ed.encre });
                         }
                         _ => ed.drag = Some(q),
                     }
@@ -260,7 +305,7 @@ impl App {
                         ed.deplace = None;
                     }
                 } else {
-                    let m = Mark { tool: ed.tool, a, b, texte: String::new() };
+                    let m = Mark { tool: ed.tool, a, b, texte: String::new(), encre: ed.encre };
                     if !relache {
                         ebauche = Some(m);
                     } else if (a - b).length() > 3.0 {
@@ -295,13 +340,19 @@ impl App {
                     _ => egui::CursorIcon::Crosshair,
                 });
             }
+            let crans = if r.contains_pointer() { ui.input(|i| i.smooth_scroll_delta.y) / 50.0 } else { 0.0 };
+            if crans != 0.0 {
+                let mut e = ed.encre;
+                e.grossir(crans);
+                ed.changer_encre(ui.ctx(), e);
+            }
             let mut fini = false;
             if let Some(s) = ed.saisie.as_mut() {
                 let at = rect.min + s.pos.to_vec2() * k;
-                let corps = annotate::corps(ed.w, ed.h) * k;
+                let corps = annotate::corps(ed.w, ed.h) * s.encre.k * k;
                 egui::Area::new(egui::Id::unique("editeur-saisie")).order(egui::Order::Foreground).fixed_pos(at - vec2(4.0, 3.0)).show(ui.ctx(), |ui| {
                     egui::Frame::new().stroke(Stroke::new(1.0, pal.accent)).corner_radius(4).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-                        let r = ui.add(egui::TextEdit::multiline(&mut s.texte).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width((rect.right() - at.x).clamp(80.0, 600.0)).desired_rows(1).font(egui::FontId::proportional(corps)).text_color(annotate::RED).lock_focus(true));
+                        let r = ui.add(egui::TextEdit::multiline(&mut s.texte).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width((rect.right() - at.x).clamp(80.0, 600.0)).desired_rows(1).font(egui::FontId::proportional(corps)).text_color(s.encre.teinte()).lock_focus(true));
                         // une zone neuve est d'abord dessinée à blanc : le focus ne tient qu'à l'image suivante
                         if s.focus {
                             r.request_focus();
@@ -357,42 +408,63 @@ impl App {
     /// si c'est demandé. Une image de l'historique qu'on n'a pas annotée n'y entre pas deux fois.
     fn finish_capture(&mut self, fin: Fin) {
         let Some(ed) = self.editor.take() else { return };
+        if self.s.encre != ed.encre {
+            self.s.encre = ed.encre;
+            self.saver.touch();
+        }
         self.out.hide = true;
         let connue = ed.origine.filter(|_| ed.marks.is_empty());
         if connue.is_some() && fin == Fin::Garder {
             return;
         }
-        let px = Arc::new((annotate::render(&ed.base, ed.w, ed.h, &ed.marks), ed.w, ed.h));
-        if fin != Fin::Garder {
-            let secret = connue.and_then(|i| self.store.as_ref()?.get(i)).is_some_and(|e| e.secret);
-            if let Err(m) = clip::write_image(self.hwnd as _, &px.0, px.1, px.2, secret) {
-                self.toast(m, true);
-            }
+        let png = (fin == Fin::Enregistrer).then(|| self.nom_image(now(), true));
+        let secret = connue.and_then(|i| self.store.as_ref()?.get(i)).is_some_and(|e| e.secret);
+        let (hwnd, wake) = (self.hwnd, self.wake.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rendus.push_back(rx);
+        self.fonds.lancer_travail(move || {
+            let px = Arc::new((annotate::render(&ed.base, ed.w, ed.h, &ed.marks), ed.w, ed.h));
+            let copie = if fin == Fin::Garder { Ok(()) } else { clip::write_image(hwnd as _, &px.0, px.1, px.2, secret) };
+            let hash = store::hash(&px.0) ^ 1;
+            let _ = tx.send(Rendue { px, hash, connue, png, copie });
+            wake(Job::Capture);
+        });
+        if !super::en_vrai() {
+            self.recevoir_capture();
         }
-        let mut id = connue.unwrap_or(0);
-        if let (None, Some(st)) = (connue, self.store.as_mut()) {
+    }
+
+    /// Une capture est rendue : son entrée, puis son fichier.
+    pub(super) fn recevoir_capture(&mut self) {
+        let Some(r) = self.rendus.pop_front().and_then(|rx| rx.recv().ok()) else { return };
+        if let Err(m) = r.copie {
+            self.toast(m, true);
+        }
+        let (px, mut id) = (r.px, r.connue.unwrap_or(0));
+        if let (None, Some(st)) = (r.connue, self.store.as_mut()) {
             let t = now();
-            let e = Entry { kind: Kind::Image, t, created: t, src: "Capture".into(), w: ed.w, h: ed.h, hash: store::hash(&px.0) ^ 1, ..Default::default() };
+            let e = Entry { kind: Kind::Image, t, created: t, src: "Capture".into(), w: px.1, h: px.2, hash: r.hash, ..Default::default() };
             let (i, new) = st.add(e);
             id = i;
             if new {
-                store::count(&self.dir, true);
+                self.compteurs.ajouter(true);
             }
             if new || !st.a_image(i) {
                 self.fonds.enregistrer(i, px.clone(), self.s.ocr);
             }
         }
-        if fin == Fin::Enregistrer {
-            let p = self.nom_capture();
+        if let Some(p) = r.png {
             let wake = self.wake.clone();
-            std::thread::spawn(move || wake(Job::Fichier(id, super::ecrire_png(&p, &px.0, px.1, px.2).map(|_| p))));
+            self.fonds.lancer_travail(move || wake(Job::Fichier(id, super::ecrire_png(&p, &px.0, px.1, px.2).map(|_| p))));
         }
         self.alertes();
     }
 
-    /// Fichier d'une capture enregistrée maintenant.
-    pub(super) fn nom_capture(&self) -> PathBuf {
+    /// Fichier d'une image de l'historique, prise à l'instant `t` ; jamais un fichier déjà là.
+    pub(super) fn nom_image(&self, t: i64, capture: bool) -> PathBuf {
         let dir = self.s.dossier_captures.clone().map(PathBuf::from).unwrap_or_else(captures_dir);
-        dir.join(format!("{} {}.png", tr!("Capture"), chrono::Local::now().format("%Y-%m-%d %H.%M.%S")))
+        let quand = chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().with_timezone(&chrono::Local).format("%Y-%m-%d %H.%M.%S");
+        let nom = format!("{} {quand}", if capture { tr!("Capture") } else { tr!("Image") });
+        (1..).map(|n| dir.join(if n == 1 { format!("{nom}.png") } else { format!("{nom} ({n}).png") })).find(|p| !p.exists()).unwrap_or_default()
     }
 }

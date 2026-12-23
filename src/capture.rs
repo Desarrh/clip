@@ -20,7 +20,8 @@ pub struct Rect { pub l: i32, pub t: i32, pub r: i32, pub b: i32 }
 
 pub struct Frame {
     pub x: i32, pub y: i32, pub w: u32, pub h: u32,
-    pub bgra: Vec<u8>,
+    /// l'écran figé, jamais recopié
+    image: Surf,
     /// Ordre Z, dessus d'abord.
     pub windows: Vec<Rect>,
     pub monitors: Vec<Rect>,
@@ -69,13 +70,13 @@ fn hover_rect(f: &Frame, m: Mode, x: i32, y: i32) -> Option<Rect> {
 
 /// Découpe `r` (coordonnées bureau) dans l'image, rognée aux bords. BGRA → RGBA, alpha forcé à 255.
 pub fn crop(frame: &Frame, r: Rect) -> Option<Shot> {
-    if frame.bgra.len() != frame.w as usize * frame.h as usize * 4 { return None; }
     let i = r.inter(frame_rect(frame))?;
     let (w, h) = (i.w() as usize, i.h() as usize);
     let mut rgba = Vec::with_capacity(w * h * 4);
+    let bgra = frame.image.px();
     for y in i.t..i.b {
         let o = ((y - frame.y) as usize * frame.w as usize + (i.l - frame.x) as usize) * 4;
-        for p in frame.bgra[o..o + w * 4].chunks_exact(4) {
+        for p in bgra[o..o + w * 4].chunks_exact(4) {
             rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
         }
     }
@@ -85,11 +86,11 @@ pub fn crop(frame: &Frame, r: Rect) -> Option<Shot> {
 // ---------------------------------------------------------------- GDI
 
 /// DC mémoire + DIB 32 bpp top-down. Libère tout dans Drop (SelectObject restauré avant DeleteObject).
-struct Surf { dc: HDC, bmp: HBITMAP, old: HGDIOBJ, bits: *mut u8 }
+struct Surf { dc: HDC, bmp: HBITMAP, old: HGDIOBJ, bits: *mut u8, len: usize }
 
 impl Surf {
     unsafe fn new(w: i32, h: i32) -> Option<Surf> {
-        let mut s = Surf { dc: CreateCompatibleDC(null_mut()), bmp: null_mut(), old: null_mut(), bits: null_mut() };
+        let mut s = Surf { dc: CreateCompatibleDC(null_mut()), bmp: null_mut(), old: null_mut(), bits: null_mut(), len: w.max(0) as usize * h.max(0) as usize * 4 };
         if s.dc.is_null() { return None; }
         let mut bi: BITMAPINFO = std::mem::zeroed();
         bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -105,6 +106,19 @@ impl Surf {
         s.old = SelectObject(s.dc, s.bmp);
         if s.old.is_null() { return None; }
         Some(s)
+    }
+
+    /// Pixels BGRX, du haut vers le bas.
+    fn px(&self) -> &[u8] {
+        // SAFETY : `bits` couvre `len` octets tant que le bitmap vit ; GDI a fini d'écrire après GdiFlush
+        unsafe { GdiFlush(); std::slice::from_raw_parts(self.bits, self.len) }
+    }
+
+    /// Copie `r` depuis `de`, assombrie de moitié ; respecte la zone à repeindre du DC.
+    unsafe fn assombrir(&self, de: &Surf, r: Rect) {
+        PatBlt(self.dc, r.l, r.t, r.w(), r.h(), BLACKNESS);
+        let moitie = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 128, AlphaFormat: 0 };
+        GdiAlphaBlend(self.dc, r.l, r.t, r.w(), r.h(), de.dc, r.l, r.t, r.w(), r.h(), moitie);
     }
 }
 
@@ -148,15 +162,12 @@ pub fn grab() -> Result<Frame, String> {
         let ok = BitBlt(s.dc, 0, 0, w, h, scr, x, y, SRCCOPY | CAPTUREBLT);
         ReleaseDC(null_mut(), scr);
         if ok == 0 { return Err(socle::tr!("{f} a échoué", f = format!("BitBlt ({})", GetLastError()))); }
-        GdiFlush();
-        let bgra = std::slice::from_raw_parts(s.bits, w as usize * h as usize * 4).to_vec();
-        drop(s);
 
         let mut windows: Vec<Rect> = Vec::new();
         EnumWindows(Some(enum_win), &mut windows as *mut _ as LPARAM);
         let mut monitors: Vec<Rect> = Vec::new();
         EnumDisplayMonitors(null_mut(), null(), Some(enum_mon), &mut monitors as *mut _ as LPARAM);
-        Ok(Frame { x, y, w: w as u32, h: h as u32, bgra, windows, monitors })
+        Ok(Frame { x, y, w: w as u32, h: h as u32, image: s, windows, monitors })
     }
 }
 
@@ -188,9 +199,14 @@ unsafe extern "system" fn enum_mon(_: HMONITOR, _: HDC, r: *mut RECT, lp: LPARAM
 
 // ---------------------------------------------------------------- select
 
-/// Sélection interactive BLOQUANTE, sur un thread dédié (crée sa fenêtre, pompe ses messages). None si annulé.
+/// Dernière zone capturée (bureau) : D la reprend.
+static DERNIERE: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
+
+/// Sélection interactive BLOQUANTE : à appeler sur un fil à part (crée sa fenêtre, pompe ses messages).
+/// None si annulé.
 pub fn select(frame: &Frame, start: Mode) -> Option<Shot> {
-    let r = std::thread::scope(|s| s.spawn(|| unsafe { run_overlay(frame, start) }).join().ok().flatten())?;
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { run_overlay(frame, start) })).ok().flatten()?;
+    if let Ok(mut d) = DERNIERE.lock() { *d = Some(r); }
     crop(frame, r)
 }
 
@@ -206,7 +222,7 @@ struct Ov<'a> {
     hover: Option<Rect>,                       // bureau
     drag: Option<((i32, i32), (i32, i32))>,    // bureau
     done: Option<Option<Rect>>,
-    bright: Surf, dark: Surf, back: Surf,
+    back: Surf,
     brush_border: HBRUSH, brush_label: HBRUSH,
     font: HFONT, old_font: HGDIOBJ,
     lw: i32, lh: i32,
@@ -228,16 +244,10 @@ fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 unsafe fn run_overlay(frame: &Frame, mode: Mode) -> Option<Rect> {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let (cw, ch) = (frame.w as i32, frame.h as i32);
-    let len = frame.w as usize * frame.h as usize * 4;
-    if cw <= 0 || ch <= 0 || frame.bgra.len() != len { return None; }
+    if cw <= 0 || ch <= 0 { return None; }
 
-    // Image claire + version assombrie (~50 %), calculées une fois.
-    let bright = Surf::new(cw, ch)?;
-    let dark = Surf::new(cw, ch)?;
+    // Ce qu'on voit : l'image assombrie, sauf la sélection ; seules les parties qui changent sont refaites.
     let back = Surf::new(cw, ch)?;
-    std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), bright.bits, len);
-    let d = std::slice::from_raw_parts_mut(dark.bits, len);
-    for (o, i) in d.iter_mut().zip(&frame.bgra) { *o = i >> 1; }
 
     let hinst = GetModuleHandleW(null());
     let class = wide("MemoireCaptureOverlay");
@@ -263,7 +273,7 @@ unsafe fn run_overlay(frame: &Frame, mode: Mode) -> Option<Rect> {
         mouse: (pt.x, pt.y),
         hover: hover_rect(frame, mode, pt.x, pt.y),
         drag: None, done: None,
-        bright, dark, back,
+        back,
         brush_border: CreateSolidBrush(COL_BORDER),
         brush_label: CreateSolidBrush(COL_LABEL),
         font: null_mut(), old_font: null_mut(),
@@ -413,10 +423,10 @@ impl Ov<'_> {
         if !hdc.is_null() {
             let p = Rect::of(ps.rcPaint);
             let back = self.back.dc;
-            BitBlt(back, p.l, p.t, p.w(), p.h(), self.dark.dc, p.l, p.t, SRCCOPY);
+            self.back.assombrir(&self.frame.image, p);
             if let Some(s) = self.sel_client() {
                 if let Some(i) = s.inter(p) {
-                    BitBlt(back, i.l, i.t, i.w(), i.h(), self.bright.dc, i.l, i.t, SRCCOPY);
+                    BitBlt(back, i.l, i.t, i.w(), i.h(), self.frame.image.dc, i.l, i.t, SRCCOPY);
                 }
                 for b in border_strips(s) { FillRect(back, &b.win(), self.brush_border); }
                 let lb = self.label_box(s);
@@ -482,6 +492,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             VK_F => o.update(h, |o| o.set_mode(Mode::Window)),
             VK_E => o.update(h, |o| o.set_mode(Mode::Screen)),
             VK_R => o.update(h, |o| o.set_mode(Mode::Region)),
+            VK_D => {
+                let r = DERNIERE.lock().ok().and_then(|d| *d).filter(|r| r.inter(frame_rect(o.frame)).is_some());
+                if r.is_some() { o.finish(r) }
+            }
             _ => {}
         },
         _ => return DefWindowProcW(h, m, wp, lp),
@@ -498,10 +512,14 @@ mod tests {
     /// Image synthétique : pixel (i, j) = BGRA [i, j, 7, 0].
     fn frame() -> Frame {
         let (x, y, w, h) = (-100, -50, 200, 100);
-        let mut bgra = Vec::new();
-        for j in 0..h { for i in 0..w { bgra.extend_from_slice(&[i as u8, j as u8, 7, 0]); } }
+        let image = unsafe {
+            let s = Surf::new(w as i32, h as i32).expect("image en mémoire");
+            let px = std::slice::from_raw_parts_mut(s.bits, s.len);
+            for (n, p) in px.chunks_exact_mut(4).enumerate() { p.copy_from_slice(&[(n as u32 % w) as u8, (n as u32 / w) as u8, 7, 0]); }
+            s
+        };
         Frame {
-            x, y, w, h, bgra,
+            x, y, w, h, image,
             windows: vec![Rect { l: -20, t: -20, r: 20, b: 20 }, Rect { l: -90, t: -40, r: 90, b: 40 }],
             monitors: vec![Rect { l: -100, t: -50, r: 0, b: 50 }, Rect { l: 0, t: -50, r: 100, b: 50 }],
         }
@@ -546,11 +564,21 @@ mod tests {
         }
     }
 
+    /// L'image assombrie en direct vaut la moitié de l'originale, et seulement là où on la refait.
     #[test]
-    fn crop_image_incoherente() {
-        let mut f = frame();
-        f.bgra.pop();
-        assert!(crop(&f, Rect { l: 0, t: 0, r: 10, b: 10 }).is_none());
+    fn assombrie_a_la_demande() {
+        let f = frame();
+        let (w, h) = (f.w as usize, f.h as usize);
+        unsafe {
+            let back = Surf::new(w as i32, h as i32).expect("image en mémoire");
+            back.assombrir(&f.image, Rect { l: 10, t: 20, r: 200, b: 100 });
+            let (a, b) = (f.image.px(), back.px());
+            for (x, y) in [(10, 20), (199, 99), (100, 60)] {
+                let o = (y * w + x) * 4;
+                for c in 0..3 { assert!((b[o + c] as i32 - a[o + c] as i32 / 2).abs() <= 1, "{x},{y}"); }
+            }
+            assert_eq!(&b[..3], &[0, 0, 0], "hors de la zone : pas touché");
+        }
     }
 
     #[test]

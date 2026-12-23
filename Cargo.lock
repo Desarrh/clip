@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "memoire"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bytemuck",
  "chacha20poly1305",

@@ -64,8 +64,12 @@ pub fn recognize(rgba: &[u8], w: u32, h: u32) -> Result<String, String> {
         if c.is_none() {
             *c = Some(engines()?);
         }
+        // le français lit aussi l'anglais (mêmes lettres, accents en plus) : l'autre seulement s'il ne trouve rien
         let mut best = String::new();
         for e in c.as_deref().unwrap_or(&[]) {
+            if score(&best) >= 3 {
+                break;
+            }
             let t = run(e, &buf, w, h).map_err(|e| format!("OCR : {e}"))?;
             if score(&t) > score(&best) {
                 best = t;
@@ -176,6 +180,15 @@ mod tests {
         let t = recognize(&img, 5120, 1440).unwrap_or_else(|e| panic!("{e}")).to_lowercase();
         eprintln!("LARGE: {t}");
         assert!(t.contains("bonjour") && t.contains("document"), "{t}");
+    }
+
+    #[test]
+    fn anglais_avec_un_seul_moteur() {
+        let img = draw(1000, 160, &[(20, 30, "The quarterly report is available in the shared folder"), (20, 90, "Which tab should we keep? It won't fit anyway.")]);
+        let t = recognize(&img, 1000, 160).unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("EN: {t}");
+        let ok = ["The quarterly report", "available in the shared folder", "Which tab should we keep?", "won't fit anyway"].iter().filter(|m| t.replace('’', "'").contains(*m)).count();
+        assert!(ok >= 3, "{t}");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use super::*;
 use egui::{Event, Key, Modifiers, pos2};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Receiver;
 
 fn ms(t: Instant) -> f64 {
@@ -53,7 +54,8 @@ fn copie(a: &mut App, data: Data) {
 }
 
 fn copied(data: Data) -> clip::Copied {
-    clip::Copied { data, src: "essai.exe".into(), title: String::new() }
+    let empreinte = if let Data::Image { rgba, w, h } = &data { store::hash_image(rgba, *w, *h) } else { 0 }; // faite par la veille
+    clip::Copied { data, src: "essai.exe".into(), title: String::new(), empreinte }
 }
 
 fn pixels(w: u32, h: u32) -> Vec<u8> {
@@ -102,9 +104,13 @@ fn mesure_historique_long() {
     let d = store::tests::tmp("m01");
     gros_journal(&d, 27_000);
     eprintln!("\nO10 27 000 entrées ({:.1} Mo) : ouverture {:.0} ms", d.join("journal.bin").metadata().unwrap().len() as f64 / 1048576.0, fois(5, || drop(Store::open(&d).unwrap())));
+    EN_VRAI.store(true, Relaxed);
     let t = Instant::now();
     let (ctx, mut a, _rx) = app_dans(d);
-    eprintln!("O10 création de l'appli {:.0} ms", ms(t));
+    let prete = ms(t);
+    a.attendre_base();
+    eprintln!("O10 appli prête à répondre {prete:.0} ms, historique lu {:.0} ms", ms(t));
+    EN_VRAI.store(false, Relaxed);
     (0..3).for_each(|_| image(&ctx, &mut a, vec![]));
     let (mut premiere, mut suivante, mut rapide_) = (vec![], vec![], vec![]);
     for i in 0..7 {
@@ -132,6 +138,38 @@ fn mesure_historique_long() {
     for mot in ["reunion", "reunion budget", "zzqx"] {
         let v: Vec<f64> = (0..5).flat_map(|_| (1..=mot.len()).map(|n| lettre(&mot[..n]).0).collect::<Vec<_>>()).collect();
         eprintln!("O8 « {mot} » : {:.1} ms par lettre (médiane), pire {:.1} ms, {} résultats", med(v.clone()), v.iter().copied().fold(0.0, f64::max), lettre(mot).1);
+    }
+}
+
+/// Le meilleur de `n` : ce que coûte le travail, quand le PC est occupé ailleurs.
+fn mieux(n: usize, mut f: impl FnMut()) -> f64 {
+    (0..n).map(|_| fois(1, &mut f)).fold(f64::MAX, f64::min)
+}
+
+/// O8 : où passe le temps d'une lettre tapée (chercher, puis préparer la liste, puis dessiner).
+#[test]
+#[ignore]
+fn mesure_recherche() {
+    let d = store::tests::tmp("m09");
+    gros_journal(&d, 27_000);
+    let (ctx, mut a, _rx) = app_dans(d);
+    (0..3).for_each(|_| image(&ctx, &mut a, vec![]));
+    a.query = "x".into();
+    eprintln!("\nO8 toute 1re lettre : {:.1} ms", fois(1, || image(&ctx, &mut a, vec![])));
+    for q in ["r", "reunion", "reunion budget", "z", "zzqx", "reuniom", "zorglub"] {
+        a.query = q.into();
+        a.refresh();
+        let chercher = mieux(15, || drop(a.index.chercher(&a.store.as_ref().unwrap().entries, q)));
+        let liste = mieux(15, || {
+            a.results_key.2 = u64::MAX;
+            a.refresh();
+        });
+        let tout = mieux(15, || {
+            a.results_key.2 = u64::MAX;
+            image(&ctx, &mut a, vec![]);
+        });
+        let rien = mieux(15, || image(&ctx, &mut a, vec![]));
+        eprintln!("O8 « {q} » : chercher {chercher:.1} ms, avec la liste {liste:.1}, avec l'image {tout:.1} (image seule {rien:.1}), {} résultats", a.results.len());
     }
 }
 
@@ -163,12 +201,17 @@ fn mesure_grandes_images() {
         let glisser = fois(1, || drop(a.gather(&[id]).unwrap()));
         a.on_job(Job::Shot(Some(Shot { rgba: px.clone(), w, h })));
         image(&ctx, &mut a, vec![]);
-        a.editor.as_mut().unwrap().marks.push(crate::annotate::Mark { tool: crate::annotate::Tool::Rect, a: pos2(100.0, 100.0), b: pos2(600.0, 400.0), texte: String::new() });
+        a.editor.as_mut().unwrap().marks.push(crate::annotate::Mark { tool: crate::annotate::Tool::Rect, a: pos2(100.0, 100.0), b: pos2(600.0, 400.0), texte: String::new(), encre: Default::default() });
+        EN_VRAI.store(true, Relaxed);
         let entree = fois(1, || image(&ctx, &mut a, vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]));
+        EN_VRAI.store(false, Relaxed);
+        let t = Instant::now();
+        a.recevoir_capture();
+        let rendue = ms(t);
         let c = copied(Data::Image { rgba: px, w, h });
         let t = Instant::now();
         a.on_copied(c);
-        eprintln!("\nO5 {w} × {h}, sur le fil de l'interface : coller {coller:.0} ms, glisser {glisser:.0} ms, Entrée dans l'éditeur {entree:.0} ms, image copiée {:.0} ms", ms(t));
+        eprintln!("\nO5 {w} × {h}, sur le fil de l'interface : coller {coller:.0} ms, glisser {glisser:.0} ms, Entrée dans l'éditeur {entree:.0} ms (puis {rendue:.0} ms en fond), image copiée {:.0} ms", ms(t));
     }
 }
 
@@ -203,6 +246,7 @@ fn mesure_vignettes() {
 
 fn fermer(a: &mut App) {
     a.oublier_supprimees();
+    a.cachee();
 }
 
 #[test]

@@ -84,6 +84,16 @@ pub fn image_de_texte(t: &str, fond: egui::Color32, encre: egui::Color32, echell
     RgbaImage::from_raw(w, h, px).unwrap_or_default()
 }
 
+/// Un chiffre au milieu d'un carré (compte à rebours d'une capture).
+pub fn image_de_chiffre(n: u64, fond: egui::Color32, encre: egui::Color32, echelle: f32) -> RgbaImage {
+    let cote = (72.0 * echelle).round().max(24.0) as u32;
+    let px = [fond.r(), fond.g(), fond.b(), 255].repeat((cote * cote) as usize);
+    let px = rendu::sur_image(px, cote, cote, |p| {
+        p.text(egui::Pos2::new(cote as f32 / 2.0, cote as f32 / 2.0), egui::Align2::CENTER_CENTER, n, egui::FontId::proportional(36.0 * echelle), encre);
+    });
+    RgbaImage::from_raw(cote, cote, px).unwrap_or_default()
+}
+
 impl Vignette {
     /// `zone` : zone de travail de l'écran où la poser (x, y, largeur, hauteur).
     pub fn nouvelle(el: &ActiveEventLoop, image: RgbaImage, bord: [u8; 3], zone: (i32, i32, i32, i32), rang: usize, cacher: bool) -> Option<Self> {
@@ -115,6 +125,12 @@ impl Vignette {
 
     pub fn hwnd(&self) -> isize {
         self.hwnd
+    }
+
+    /// Autre image, de la même taille.
+    pub fn montrer(&mut self, image: RgbaImage) {
+        self.image = image;
+        self.window.request_redraw();
     }
 
     fn coin(&self) -> (i32, i32) {

@@ -16,6 +16,8 @@ struct Remplir {
     id: u64,
     champs: Vec<(String, String)>,
     focus: bool,
+    /// collé une fois rempli (sinon : copié)
+    coller: bool,
 }
 
 pub struct Snip {
@@ -26,6 +28,9 @@ pub struct Snip {
     remplir: Option<Remplir>,
     a_importer: usize,
     focus_nom: bool,
+    /// curseur à mettre dans la recherche, liste à faire défiler jusqu'au choix
+    focus: bool,
+    defile: bool,
     suppr: bool,
 }
 
@@ -35,7 +40,7 @@ pub struct PanneauQr {
     revele: HashSet<usize>,
 }
 
-fn ouvrir_adresse(url: &str) {
+pub(super) fn ouvrir_adresse(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     // seulement http et https, vérifié ici une dernière fois
@@ -61,7 +66,7 @@ impl App {
                 Err(e) => return self.toast(e, true),
             };
             let a_importer = snippets::a_importer(&liste);
-            self.snip = Some(Box::new(Snip { liste, sel: None, recherche: String::new(), sale: None, remplir: None, a_importer, focus_nom: false, suppr: false }));
+            self.snip = Some(Box::new(Snip { liste, sel: None, recherche: String::new(), sale: None, remplir: None, a_importer, focus_nom: false, focus: true, defile: false, suppr: false }));
             self.detail = false;
         }
         if let (Some(t), Some(sn)) = (nouveau, self.snip.as_mut()) {
@@ -72,9 +77,23 @@ impl App {
             }
             sn.liste.push(Snippet { id, nom, texte: t, t: crate::store::now() });
             sn.sel = Some(id);
-            sn.focus_nom = true;
+            (sn.focus_nom, sn.focus) = (true, false);
             sn.sale = Some(Instant::now());
         }
+    }
+
+    /// Un snippet à champs choisi dans la fenêtre rapide : ses champs, puis il est collé.
+    pub fn remplir_snippet(&mut self, id: u64) {
+        self.ouvrir_snip(None);
+        let Some(mut sn) = self.snip.take() else { return };
+        self.utiliser_snippet(&mut sn, id, true);
+        self.snip = Some(sn);
+    }
+
+    /// Texte prêt d'un snippet sans champ : mis dans le presse-papiers, à coller.
+    pub(super) fn coller_snippet(&mut self, s: &Snippet) {
+        let t = snippets::remplir(&s.texte, &[]);
+        self.ecrire_texte(t, true);
     }
 
     pub(super) fn fermer_snip(&mut self) {
@@ -96,22 +115,23 @@ impl App {
         }
     }
 
-    fn ecrire_texte(&mut self, t: String) {
+    fn ecrire_texte(&mut self, t: String, coller: bool) {
         // un modèle rempli n'est pas une copie de l'utilisateur : ni historique, ni Win+V
         match crate::clip::write(self.hwnd as _, &Data::Text(t), true) {
+            Ok(()) if coller && self.s.coller_direct => self.out.coller = true,
             Ok(()) => self.copied(),
             Err(m) => self.toast(m, true),
         }
     }
 
-    fn copier_snippet(&mut self, sn: &mut Snip, id: u64) {
+    fn utiliser_snippet(&mut self, sn: &mut Snip, id: u64, coller: bool) {
         let Some(s) = sn.liste.iter().find(|s| s.id == id).cloned() else { return };
         let a = snippets::analyser(&s.texte);
         if a.champs.is_empty() {
             let t = snippets::remplir(&s.texte, &[]);
-            self.ecrire_texte(t);
+            self.ecrire_texte(t, coller);
         } else {
-            sn.remplir = Some(Remplir { id, champs: a.champs, focus: true });
+            sn.remplir = Some(Remplir { id, champs: a.champs, focus: true, coller });
         }
     }
 
@@ -155,6 +175,26 @@ impl App {
             sn.sel = ids.first().copied();
         }
 
+        // ↑ ↓ et Entrée, sauf quand on écrit dans un champ autre que la recherche
+        let mut a_coller = None;
+        if sn.remplir.is_none() && (!saisie || ctx.memory(|m| m.has_focus(Id::unique("snip-recherche")))) {
+            let k = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+            let (haut, bas, entree) = (k(Key::ArrowUp), k(Key::ArrowDown), k(Key::Enter));
+            // le choix suit la recherche
+            let i = ids.iter().position(|x| Some(*x) == sn.sel);
+            let j = match i {
+                Some(i) if haut => Some(i.saturating_sub(1)),
+                Some(i) if bas => Some((i + 1).min(ids.len() - 1)),
+                Some(i) => Some(i),
+                None => (!ids.is_empty()).then_some(0),
+            };
+            if i != j && let Some(&x) = j.and_then(|j| ids.get(j)) {
+                (sn.sel, sn.defile, sn.suppr) = (Some(x), true, false);
+            }
+            if entree {
+                a_coller = sn.sel.filter(|x| ids.contains(x));
+            }
+        }
         let mut a_copier = None;
         let mut nouveau = false;
         let mut importer = false;
@@ -194,7 +234,11 @@ impl App {
             ui.painter().rect(sr, cr(14.0), p.surface, Stroke::new(1.0, p.border), StrokeKind::Inside);
             icone(ui, pos2(sr.left() + 22.0, cy), 16.0, Icon::Search, p.accent);
             let mut enfant = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sr.left() + 42.0, sr.top()), pos2(sr.right() - 12.0, sr.bottom()))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            enfant.add(egui::TextEdit::singleline(&mut sn.recherche).id(Id::unique("snip-recherche")).hint_text(tr!("Chercher")).frame(egui::Frame::NONE).desired_width(sr.width() - 60.0).margin(egui::Margin::ZERO).font(f(15.0)).text_color(p.text));
+            let champ = enfant.add(egui::TextEdit::singleline(&mut sn.recherche).id(Id::unique("snip-recherche")).hint_text(tr!("Chercher")).frame(egui::Frame::NONE).desired_width(sr.width() - 60.0).margin(egui::Margin::ZERO).font(f(15.0)).text_color(p.text));
+
+            if std::mem::take(&mut sn.focus) {
+                champ.request_focus();
+            }
 
             let haut = s.top() + 76.0;
             let liste_r = Rect::from_min_max(pos2(s.left() + 12.0, haut), pos2(s.left() + (s.width() * 0.38).min(340.0), s.bottom() - 12.0));
@@ -208,7 +252,12 @@ impl App {
                     ui.add_space(14.0);
                     ui.label(egui::RichText::new(if sn.liste.is_empty() { tr!("Aucun") } else { tr!("Aucun") }).color(p.muted));
                 }
-                egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("snip-liste").show_rows(ui, 56.0, ids.len(), |ui, plage| {
+                let mut zone = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("snip-liste");
+                if let (true, Some(i)) = (std::mem::take(&mut sn.defile), ids.iter().position(|x| Some(*x) == sn.sel)) {
+                    let pas = 56.0 + ui.spacing().item_spacing.y;
+                    zone = zone.vertical_scroll_offset((i as f32 * pas - (ui.available_height() - pas) / 2.0).max(0.0));
+                }
+                zone.show_rows(ui, 56.0, ids.len(), |ui, plage| {
                     for i in plage {
                         let Some(s) = sn.liste.iter().find(|s| s.id == ids[i]) else { continue };
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
@@ -330,7 +379,11 @@ impl App {
             sn.sale = Some(Instant::now());
         }
         if let Some(id) = a_copier {
-            self.copier_snippet(sn, id);
+            self.utiliser_snippet(sn, id, false);
+        }
+        if let Some(id) = a_coller {
+            self.utiliser_snippet(sn, id, true);
+            fermer |= self.out.coller;
         }
         // champs à remplir
         if let Some(mut r) = sn.remplir.take() {
@@ -353,14 +406,16 @@ impl App {
                     ui.add_space(6.0);
                 }
                 ui.add_space(6.0);
-                if ui.add(egui::Button::new(egui::RichText::new(tr!("Copier")).color(op.on_accent).strong()).fill(op.accent).corner_radius(cr(16.0)).min_size(vec2(110.0, 32.0))).clicked() {
+                let nom = if r.coller && self.s.coller_direct { tr!("Coller") } else { tr!("Copier") };
+                if ui.add(egui::Button::new(egui::RichText::new(nom).color(op.on_accent).strong()).fill(op.accent).corner_radius(cr(16.0)).min_size(vec2(110.0, 32.0))).clicked() {
                     valider = true;
                 }
             });
             if valider {
                 if let Some(s) = sn.liste.iter().find(|s| s.id == r.id) {
                     let t = snippets::remplir(&s.texte, &r.champs);
-                    self.ecrire_texte(t);
+                    self.ecrire_texte(t, r.coller);
+                    fermer |= self.out.coller;
                 }
             } else if !m.close {
                 sn.remplir = Some(r);

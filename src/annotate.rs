@@ -24,6 +24,43 @@ pub struct Mark {
     pub a: Pos2,
     pub b: Pos2,
     pub texte: String,
+    pub encre: Encre,
+}
+
+/// Couleur (rang dans `COULEURS`) et épaisseur (1 : celle de l'image) d'une marque.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Encre {
+    pub couleur: usize,
+    pub k: f32,
+}
+
+impl Default for Encre {
+    fn default() -> Self {
+        Encre { couleur: 0, k: 1.0 }
+    }
+}
+
+pub const COULEURS: [Color32; 4] = [RED, Color32::from_rgb(250, 204, 21), Color32::from_rgb(22, 163, 74), Color32::from_rgb(37, 99, 235)];
+
+impl Encre {
+    pub fn teinte(self) -> Color32 {
+        COULEURS[self.couleur.min(COULEURS.len() - 1)]
+    }
+
+    /// Écriture posée sur cette couleur.
+    fn dessus(self) -> Color32 {
+        if self.couleur == 1 { Color32::from_rgb(40, 30, 10) } else { Color32::WHITE }
+    }
+
+    /// Surligneur : jaune par défaut, sinon la couleur choisie, éclaircie.
+    fn surligneur(self) -> [u32; 3] {
+        let c = self.teinte();
+        if self.couleur <= 1 { JAUNE } else { [c.r(), c.g(), c.b()].map(|v| (v as u32 + 2 * 255) / 3) }
+    }
+
+    pub fn grossir(&mut self, crans: f32) {
+        self.k = (self.k * 1.15f32.powf(crans)).clamp(0.4, 4.0);
+    }
 }
 
 pub const RED: Color32 = Color32::from_rgb(229, 59, 59);
@@ -56,7 +93,7 @@ impl Mark {
 
     /// Boîte montrée autour de la marque choisie.
     pub fn boite(&self, ep: f32) -> Rect {
-        if self.tool == Tool::Numero { Rect::from_center_size(self.a, Vec2::splat(ep * 9.0)) } else { self.rect() }
+        if self.tool == Tool::Numero { Rect::from_center_size(self.a, Vec2::splat(ep * self.encre.k * 9.0)) } else { self.rect() }
     }
 
     /// Cadre et ellipse : seulement près du trait, pour atteindre ce qu'ils entourent.
@@ -66,7 +103,7 @@ impl Mark {
             Tool::Arrow => {
                 let ab = self.b - self.a;
                 let t = ((p - self.a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
-                p.distance(self.a + ab * t) <= tol + ep
+                p.distance(self.a + ab * t) <= tol + ep * self.encre.k
             }
             Tool::Rect => r.expand(tol).contains(p) && !r.shrink(tol).contains(p),
             Tool::Ellipse => {
@@ -94,7 +131,7 @@ pub fn fond(base: &[u8], w: u32, h: u32, marks: &[Mark]) -> Vec<u8> {
     for m in marks {
         match m.tool {
             Tool::Blur => pixelate(&mut img, w, h, m.rect()),
-            Tool::Surligneur => surligner(&mut img, w, h, m.rect()),
+            Tool::Surligneur => surligner(&mut img, w, h, m.rect(), m.encre.surligneur()),
             _ => {}
         }
     }
@@ -103,11 +140,13 @@ pub fn fond(base: &[u8], w: u32, h: u32, marks: &[Mark]) -> Vec<u8> {
 
 /// Dessine les autres marques : `o` = place du coin de l'image, `k` = points par pixel de l'image.
 pub fn peindre(p: &Painter, marks: &[Mark], o: Pos2, k: f32, ep: f32) {
-    let st = Stroke::new((ep * k).max(1.0), RED);
+    let base = ep;
     let e = |q: Pos2| o + q.to_vec2() * k;
     let mut n = 0;
     for m in marks {
         let (a, b) = (e(m.a), e(m.b));
+        let (ep, col) = (base * m.encre.k, m.encre.teinte());
+        let st = Stroke::new((ep * k).max(1.0), col);
         match m.tool {
             Tool::Rect => {
                 p.rect_stroke(Rect::from_two_pos(a, b), ep * k * 0.5, st, egui::StrokeKind::Middle);
@@ -127,16 +166,16 @@ pub fn peindre(p: &Painter, marks: &[Mark], o: Pos2, k: f32, ep: f32) {
                 let tete = (st.width * 4.5).min(long * 0.6);
                 let cote = vec2(-u.y, u.x) * tete * 0.5;
                 p.line_segment([a, b - u * tete * 0.7], st);
-                p.circle_filled(a, st.width / 2.0, RED);
-                p.add(Shape::convex_polygon(vec![b, b - u * tete + cote, b - u * tete - cote], RED, Stroke::NONE));
+                p.circle_filled(a, st.width / 2.0, col);
+                p.add(Shape::convex_polygon(vec![b, b - u * tete + cote, b - u * tete - cote], col, Stroke::NONE));
             }
             Tool::Texte => {
-                p.text(Rect::from_two_pos(a, b).min, Align2::LEFT_TOP, &m.texte, FontId::proportional(ep * 7.0 * k), RED);
+                p.text(Rect::from_two_pos(a, b).min, Align2::LEFT_TOP, &m.texte, FontId::proportional(ep * 7.0 * k), col);
             }
             Tool::Numero => {
                 n += 1;
-                p.circle_filled(a, ep * 4.5 * k, RED);
-                p.text(a, Align2::CENTER_CENTER, n, FontId::new(ep * 5.5 * k, socle::theme::bold()), Color32::WHITE);
+                p.circle_filled(a, ep * 4.5 * k, col);
+                p.text(a, Align2::CENTER_CENTER, n, FontId::new(ep * 5.5 * k, socle::theme::bold()), m.encre.dessus());
             }
             Tool::Blur | Tool::Surligneur | Tool::Choisir => {}
         }
@@ -157,13 +196,13 @@ fn bornes(r: Rect, w: u32, h: u32) -> (u32, u32, u32, u32) {
     (cl(r.left(), w), cl(r.top(), h), cl(r.right(), w), cl(r.bottom(), h))
 }
 
-/// Multiplie par du jaune : le texte foncé reste lisible, le blanc devient jaune.
-fn surligner(img: &mut [u8], w: u32, h: u32, r: Rect) {
+/// Multiplie par une couleur claire : le texte foncé reste lisible, le blanc prend la couleur.
+fn surligner(img: &mut [u8], w: u32, h: u32, r: Rect, teinte: [u32; 3]) {
     let (l, t, r, b) = bornes(r, w, h);
     for y in t..b {
         for x in l..r {
             let o = ((y * w + x) * 4) as usize;
-            (0..3).for_each(|c| img[o + c] = (img[o + c] as u32 * JAUNE[c] / 255) as u8);
+            (0..3).for_each(|c| img[o + c] = (img[o + c] as u32 * teinte[c] / 255) as u8);
         }
     }
 }
@@ -213,7 +252,7 @@ mod tests {
     use super::*;
 
     pub fn m(tool: Tool, a: (f32, f32), b: (f32, f32)) -> Mark {
-        Mark { tool, a: pos2(a.0, a.1), b: pos2(b.0, b.1), texte: String::new() }
+        Mark { tool, a: pos2(a.0, a.1), b: pos2(b.0, b.1), texte: String::new(), encre: Encre::default() }
     }
 
     #[test]

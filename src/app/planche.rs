@@ -90,12 +90,22 @@ pub struct Planche {
 }
 
 impl Planche {
-    fn nouvelle(mag: Magasin, dir: &std::path::Path, wake: Wake, fiches: Vec<Fiche>, id: u64, t: Tableau, sombre: bool) -> Self {
+    /// `avant` : l'ouvrier du tableau fermé juste avant, dont les images doivent d'abord être écrites.
+    fn nouvelle(mag: Magasin, dir: &std::path::Path, wake: Wake, fiches: Vec<Fiche>, id: u64, t: Tableau, sombre: bool, avant: Option<std::thread::JoinHandle<()>>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<Tache>();
         let (m2, dir2, w2) = (mag.clone(), dir.to_path_buf(), wake.clone());
-        let ouvrier = std::thread::Builder::new().name("tableau".into()).spawn(move || travail(m2, dir2, w2, rx)).ok();
-        let nom = t.nom.clone();
+        // tout de suite, jamais en fond : une image posée entre-temps y passerait
         mag.nettoyer(id, &t);
+        let ouvrier = std::thread::Builder::new()
+            .name("tableau".into())
+            .spawn(move || {
+                if let Some(h) = avant {
+                    let _ = h.join();
+                }
+                travail(m2, dir2, w2, rx)
+            })
+            .ok();
+        let nom = t.nom.clone();
         Planche {
             mag,
             wake,
@@ -231,10 +241,11 @@ impl Planche {
         if self.id == 0 {
             return; // tableau qu'on vient de supprimer
         }
-        self.t.vue = {
+        // pas encore dessiné : la vue enregistrée reste
+        if self.canvas.is_finite() && !self.vue_a_poser {
             let o = self.cam.monde(self.canvas.min);
-            [o.x, o.y, self.cam.z]
-        };
+            self.t.vue = [o.x, o.y, self.cam.z];
+        }
         if let Some(h) = self.ecriture.take() {
             let _ = h.join();
         }
@@ -251,18 +262,17 @@ impl Planche {
         }
     }
 
-    /// Termine le travail en cours (images, enregistrement) : à la fermeture du tableau ou de l'app.
-    fn terminer(&mut self) {
+    /// Enregistre le tableau. Son ouvrier finit seul les images en attente : on le rend, pour l'attendre
+    /// avant de quitter ou de relire un tableau.
+    fn terminer(&mut self) -> Option<std::thread::JoinHandle<()>> {
         self.taches = None;
-        if let Some(h) = self.ouvrier.take() {
-            let _ = h.join();
-        }
         if let Some(h) = self.ecriture.take() {
             let _ = h.join();
         }
         if self.sale.is_some() || self.edition.is_some() {
             self.enregistrer(true);
         }
+        self.ouvrier.take()
     }
 
     fn valider_texte(&mut self, ctx: &egui::Context) {
@@ -387,7 +397,7 @@ impl App {
         });
         match r {
             Ok((mag, fiches, id, t)) => {
-                self.planche = Some(Box::new(Planche::nouvelle(mag, &self.dir, self.wake.clone(), fiches, id, t, self.opaque.dark)));
+                self.planche = Some(Box::new(Planche::nouvelle(mag, &self.dir, self.wake.clone(), fiches, id, t, self.opaque.dark, self.ouvrier.take())));
                 self.detail = false;
             }
             Err(e) => self.toast(e, true),
@@ -427,7 +437,7 @@ impl App {
             if pl.edition.is_some() {
                 pl.valider_texte(&self.ctx);
             }
-            pl.terminer();
+            self.ouvrier = pl.terminer();
         }
         self.focus_search = true;
     }
@@ -447,17 +457,28 @@ impl App {
     /// Quitter : réglages enregistrés, images copiées et tableau enregistré jusqu'au bout.
     pub fn fin(&mut self) {
         self.save_settings();
+        self.attendre_base();
+        while !self.rendus.is_empty() {
+            self.recevoir_capture();
+        }
         // Windows s'éteint : il ne laisse que 4,5 s
         self.fonds.attendre(Duration::from_secs(if socle::arret::en_cours() { 3 } else { 10 }));
         if let Some(st) = self.store.as_mut() {
             st.reessayer();
+            st.noter_remontees();
+        }
+        if let Some(f) = self.compteurs.ecriture() {
+            f();
         }
         self.vider_exports(Duration::ZERO);
         if let Some(mut pl) = self.planche.take() {
             if pl.edition.is_some() {
                 pl.valider_texte(&self.ctx);
             }
-            pl.terminer();
+            self.ouvrier = pl.terminer();
+        }
+        if let Some(h) = self.ouvrier.take() {
+            let _ = h.join();
         }
     }
 
@@ -1044,6 +1065,7 @@ impl App {
                                 ui.painter().rect_filled(r, cr(10.0), p.hover_bg);
                             }
                             let vignette = if *kind == Kind::Image && !*secret {
+                                self.thumbs_vues.insert(*id, self.image_n);
                                 if !self.thumbs.contains_key(id) {
                                     self.thumbs.insert(*id, None);
                                     self.fonds.vignette(*id);

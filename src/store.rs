@@ -65,6 +65,8 @@ pub struct Store {
     fin: u64,
     /// enregistrements que le disque a refusés, réessayés à l'écriture suivante
     attente: Vec<u8>,
+    /// longs textes remontés en tête, pas encore réécrits au journal (voir `remonter`)
+    remontees: HashSet<u64>,
     /// le disque refuse d'écrire (déjà dit une fois)
     en_panne: bool,
     /// à montrer une fois à l'utilisateur
@@ -182,6 +184,11 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Empreinte d'une image copiée (ses pixels et ses dimensions).
+pub fn hash_image(rgba: &[u8], w: u32, h: u32) -> u64 {
+    hash(rgba) ^ ((w as u64) << 32 | h as u64)
+}
+
 /// FNV-1a : dédoublonnage des copies identiques
 pub fn hash(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3))
@@ -239,6 +246,7 @@ impl Store {
             file,
             fin: l.fin as u64,
             attente: Vec::new(),
+            remontees: HashSet::new(),
             en_panne: false,
             alerte: None,
             entries,
@@ -259,7 +267,7 @@ impl Store {
                 // fin tronquée (coupure pendant une écriture) : à retirer, on écrira derrière
                 s.file.set_len(s.fin).map_err(|e| tr!("journal : {e}", e = e))?;
             }
-        } else if write && s.ops > 1000 && s.ops > s.entries.len() * 2 {
+        } else if write && (s.ops > 1000 && s.ops > s.entries.len() * 2 || s.gonfle()) {
             let _ = s.compact();
         }
         Ok(s)
@@ -272,10 +280,12 @@ impl Store {
     /// Une seule écriture sur le disque, quel que soit le nombre d'opérations.
     fn write_all(&mut self, ops: &[Op]) {
         for op in ops {
-            self.changees.push(match op {
+            let id = match op {
                 Op::Put(e) => e.id,
                 Op::Del(id) => *id,
-            });
+            };
+            self.changees.push(id);
+            self.remontees.remove(&id);
             let Ok(json) = serde_json::to_vec(op) else { continue };
             let sealed = self.crypt.seal(&json);
             self.attente.extend((sealed.len() as u32).to_le_bytes());
@@ -361,8 +371,7 @@ impl Store {
                 old.src = e.src;
             }
             let id = old.id;
-            self.write(&Op::Put(old.clone()));
-            self.entries.insert(0, old);
+            self.en_tete(old);
             return (id, false);
         }
         if e.id == 0 {
@@ -372,6 +381,42 @@ impl Store {
         self.write(&Op::Put(e.clone()));
         self.entries.insert(0, e);
         (id, true)
+    }
+
+    /// Remet une entrée en tête : elle vient de resservir.
+    pub fn remonter(&mut self, id: u64) {
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else { return };
+        let mut e = self.entries.remove(pos);
+        e.t = now();
+        self.en_tete(e);
+    }
+
+    /// Un long texte n'est pas réécrit en entier à chaque fois : sa nouvelle date attend `noter_remontees`.
+    /// Un arrêt brutal ne perd que cette date.
+    fn en_tete(&mut self, e: Entry) {
+        if e.text.len() > 4096 {
+            self.remontees.insert(e.id);
+            self.changees.push(e.id);
+            self.generation += 1;
+        } else {
+            self.write(&Op::Put(e.clone()));
+        }
+        self.entries.insert(0, e);
+    }
+
+    /// Écrit les dates en attente : de temps en temps, et en quittant.
+    pub fn noter_remontees(&mut self) {
+        let ids = std::mem::take(&mut self.remontees);
+        let ops: Vec<Op> = self.entries.iter().filter(|e| ids.contains(&e.id)).map(|e| Op::Put(e.clone())).collect();
+        if !ops.is_empty() {
+            self.write_all(&ops);
+        }
+    }
+
+    /// Le journal pèse bien plus que ce qu'il contient encore.
+    pub fn gonfle(&self) -> bool {
+        let vivant: u64 = self.entries.iter().map(|e| e.text.len() as u64 + 300).sum();
+        self.fin > 3 * vivant + (8 << 20)
     }
 
     pub fn get(&self, id: u64) -> Option<&Entry> {
@@ -426,6 +471,11 @@ impl Store {
         load_image(&self.crypt, &self.dir, id)
     }
 
+    /// Le PNG tel qu'il est gardé (déchiffré, pas décodé) : pour l'écrire dans un fichier.
+    pub fn png(&self, id: u64) -> Result<Vec<u8>, String> {
+        png(&self.crypt, &self.dir, id)
+    }
+
     /// L'image est bien sur le disque.
     pub fn a_image(&self, id: u64) -> bool {
         self.img_path(id).exists()
@@ -445,6 +495,7 @@ impl Store {
         self.file = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|e| tr!("journal : {e}", e = e))?;
         self.fin = buf.len() as u64;
         self.attente.clear();
+        self.remontees.clear();
         self.en_panne = false;
         self.ops = self.entries.len();
         Ok(())
@@ -529,9 +580,13 @@ fn img_path(dir: &Path, id: u64) -> PathBuf {
     dir.join("img").join(format!("{id}.bin"))
 }
 
-fn load_image(c: &Crypt, dir: &Path, id: u64) -> Result<(Vec<u8>, u32, u32), String> {
+fn png(c: &Crypt, dir: &Path, id: u64) -> Result<Vec<u8>, String> {
     let data = std::fs::read(img_path(dir, id)).map_err(|e| tr!("image introuvable : {e}", e = e))?;
-    let png = c.open_box(&data)?;
+    c.open_box(&data)
+}
+
+fn load_image(c: &Crypt, dir: &Path, id: u64) -> Result<(Vec<u8>, u32, u32), String> {
+    let png = png(c, dir, id)?;
     let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(|e| tr!("image abîmée : {e}", e = e))?.to_rgba8();
     let (w, h) = img.dimensions();
     Ok((img.into_raw(), w, h))
@@ -550,6 +605,10 @@ impl ImageReader {
 
     pub fn load(&self, id: u64) -> Result<(Vec<u8>, u32, u32), String> {
         load_image(&self.crypt, &self.dir, id)
+    }
+
+    pub fn png(&self, id: u64) -> Result<Vec<u8>, String> {
+        png(&self.crypt, &self.dir, id)
     }
 
     fn thumb_path(&self, id: u64) -> PathBuf {
@@ -600,18 +659,46 @@ impl ImageReader {
 /// jour local « AAAA-MM-JJ » → [copies, captures]
 pub type Stats = BTreeMap<String, [u32; 2]>;
 
-pub fn count(dir: &Path, capture: bool) {
-    let p = dir.join("stats.json");
-    let mut s: Stats = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-    s.entry(day).or_default()[capture as usize] += 1;
-    // garder ~2 ans
-    while s.len() > 800 {
-        let Some(k) = s.keys().next().cloned() else { break };
-        s.remove(&k);
+/// Compteurs du jour, gardés en mémoire et écrits quelques secondes après : une copie n'attend pas le disque.
+pub struct Compteurs {
+    fichier: PathBuf,
+    stats: Stats,
+    /// quand écrire
+    echeance: Option<std::time::Instant>,
+}
+
+impl Compteurs {
+    pub fn ouvrir(dir: &Path) -> Self {
+        let fichier = dir.join("stats.json");
+        let stats = std::fs::read(&fichier).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| {
+            // illisible : gardé à côté, il va être réécrit
+            let _ = std::fs::copy(&fichier, fichier.with_extension("json.bad"));
+            Stats::default()
+        });
+        Compteurs { fichier, stats, echeance: None }
     }
-    if let Ok(b) = serde_json::to_vec(&s) {
-        let _ = socle::paths::write_atomic(&p, &b);
+
+    pub fn ajouter(&mut self, capture: bool) {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.stats.entry(day).or_default()[capture as usize] += 1;
+        // garder ~2 ans
+        while self.stats.len() > 800 {
+            self.stats.pop_first();
+        }
+        self.echeance.get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    pub fn echeance(&self) -> Option<std::time::Instant> {
+        self.echeance
+    }
+
+    /// À écrire maintenant, s'il y a du nouveau.
+    pub fn ecriture(&mut self) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        self.echeance.take()?;
+        let (p, b) = (self.fichier.clone(), serde_json::to_vec(&self.stats).ok()?);
+        Some(move || {
+            let _ = socle::paths::write_atomic(&p, &b);
+        })
     }
 }
 
@@ -880,9 +967,14 @@ pub mod tests {
         s.add(txt("récent"));
         assert_eq!(s.prune(180, 90, u64::MAX), 1);
         assert_eq!(s.entries.len(), 2);
-        count(&d, false);
-        count(&d, false);
-        count(&d, true);
+        let mut c = Compteurs::ouvrir(&d);
+        c.ajouter(false);
+        c.ajouter(false);
+        c.ecriture().unwrap()();
+        assert!(c.ecriture().is_none(), "rien de neuf, rien d'écrit");
+        let mut c = Compteurs::ouvrir(&d);
+        c.ajouter(true);
+        c.ecriture().unwrap()();
         let v: serde_json::Value = serde_json::from_str(&week_json(&d, None).unwrap()).unwrap();
         assert_eq!((v["v"].as_u64(), v["copies"].as_u64(), v["captures"].as_u64()), (Some(1), Some(2), Some(1)));
         let v: serde_json::Value = serde_json::from_str(&week_json(&d, Some("2026-11-26")).unwrap()).unwrap();

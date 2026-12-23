@@ -21,6 +21,7 @@ use socle::theme::{self, Habillage, ModeTheme, Palette};
 use socle::tr;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,10 @@ pub struct Settings {
     pub langue: String,
     /// fond (uni par défaut), accent, animations
     pub apparence: socle::theme::Apparence,
+    /// place et taille choisies pour la fenêtre, par écran (x, y, largeur, hauteur, agrandie)
+    pub places: std::collections::BTreeMap<String, [i32; 5]>,
+    /// annotations : couleur et épaisseur choisies en dernier
+    pub encre: crate::annotate::Encre,
     /// dernier « raccourci déjà pris » annoncé fenêtre cachée : pas redit à chaque démarrage
     pub avis: String,
     /// mise à jour : vérification automatique, dernière vérification
@@ -91,6 +96,8 @@ impl Default for Settings {
             cacher_partages: true,
             langue: String::new(),
             apparence: Default::default(),
+            places: Default::default(),
+            encre: Default::default(),
             avis: String::new(),
             maj: Default::default(),
         }
@@ -110,6 +117,12 @@ pub enum Job {
     Preview(u64, Vec<u8>, u32, u32),
     Thumb(u64, Vec<u8>, u32, u32),
     Shot(Option<Shot>),
+    /// l'historique est ouvert (fil de démarrage)
+    Base,
+    /// une capture terminée est rendue
+    Capture,
+    /// image de l'historique mise dans le presse-papiers ; vrai : à coller maintenant
+    Image(u64, bool, Result<(), String>),
     Info(String, bool),
     /// capture enregistrée en PNG (entrée, fichier), ou la raison de l'échec
     Fichier(u64, Result<PathBuf, String>),
@@ -135,6 +148,8 @@ pub struct Out {
     pub coller: bool,
     /// images à épingler à l'écran
     pub epingler: Vec<image::RgbaImage>,
+    /// snippet à champs choisi dans la fenêtre rapide : à remplir dans la fenêtre principale
+    pub snippet: Option<u64>,
     pub fermer_vignettes: bool,
     /// le réglage « cacher aux partages » a changé : les vignettes le suivent
     pub partages: bool,
@@ -257,10 +272,20 @@ pub struct App {
     /// « Repartir de zéro » attend sa confirmation
     zero: bool,
     essai_base: Instant,
+    /// historique en cours d'ouverture, et copies reçues d'ici là
+    base: Option<std::sync::mpsc::Receiver<Result<Store, String>>>,
+    arrivees: Vec<clip::Copied>,
+    compteurs: store::Compteurs,
+    /// ouvrier du dernier tableau fermé, s'il finit encore d'écrire
+    ouvrier: Option<std::thread::JoinHandle<()>>,
+    /// captures terminées dont l'image finale est en train d'être rendue
+    rendus: std::collections::VecDeque<std::sync::mpsc::Receiver<editeur::Rendue>>,
     dir: PathBuf,
     index: recherche::Index,
     query: String,
     results: Vec<u64>,
+    /// placement des cartes, tant que ni les résultats ni la fenêtre ne changent
+    places: Option<Rc<fil::Places>>,
     results_key: (String, usize, u64, NaiveDate, NaiveDate),
     sel: usize,
     /// multi-sélection (Ctrl+clic, Maj+clic), dans l'ordre du clic
@@ -276,6 +301,9 @@ pub struct App {
     preview: Option<(u64, egui::TextureHandle)>,
     preview_wanted: u64,
     thumbs: std::collections::HashMap<u64, Option<egui::TextureHandle>>,
+    /// à quelle image de la fenêtre chaque miniature a servi en dernier
+    thumbs_vues: std::collections::HashMap<u64, u64>,
+    image_n: u64,
     /// lignes dessinées à la dernière image (tests)
     pub rows: Vec<Rect>,
     editor: Option<editeur::Editor>,
@@ -298,6 +326,15 @@ pub struct App {
     exports: Option<u32>,
     #[cfg(test)]
     pub bulles: Vec<String>,
+    /// ce qui aurait été ouvert (essais)
+    #[cfg(test)]
+    pub ouverts: Vec<String>,
+    /// une image de l'historique part vers le presse-papiers : Entrée tenue ne la colle pas deux fois
+    image_part: bool,
+    /// dernière image enregistrée en PNG : Ctrl+S tenu n'en écrit pas dix
+    png_vu: Option<(u64, Instant)>,
+    /// texte en cours de correction dans l'aperçu (entrée, texte)
+    corrige: Option<(u64, String)>,
     pub paused: bool,
     focus_search: bool,
     scroll_to_sel: bool,
@@ -308,6 +345,13 @@ pub struct App {
 
 fn now() -> i64 {
     store::now()
+}
+
+/// Le travail long part en fond. Pas dans les essais, où tout se fait à la suite (sauf les mesures).
+static EN_VRAI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(test));
+
+fn en_vrai() -> bool {
+    EN_VRAI.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl App {
@@ -360,10 +404,16 @@ impl App {
             panne: None,
             zero: false,
             essai_base: Instant::now(),
+            base: None,
+            arrivees: Vec::new(),
+            compteurs: store::Compteurs::ouvrir(&dir),
+            rendus: Default::default(),
+            ouvrier: None,
             dir,
             index: Default::default(),
             query: String::new(),
             results: Vec::new(),
+            places: None,
             results_key: (String::new(), usize::MAX, 0, auj, auj),
             sel: 0,
             multi: Vec::new(),
@@ -377,12 +427,15 @@ impl App {
             preview: None,
             preview_wanted: 0,
             thumbs: Default::default(),
+            thumbs_vues: Default::default(),
+            image_n: 0,
             rows: Vec::new(),
             editor: None,
             rapide: None,
             file: None,
             supprimees: None,
-            hwnd: 0,
+            // essais : un numéro par appli, pour retrouver ce qu'elle a copié
+            hwnd: if cfg!(test) { std::process::id() as isize + crate::tableau::nouvel_id() as isize % 1_000_000_007 } else { 0 },
             wake,
             fonds,
             visible: cfg!(test) || socle::testmode::enabled(),
@@ -391,6 +444,11 @@ impl App {
             exports: None,
             #[cfg(test)]
             bulles: Vec::new(),
+            #[cfg(test)]
+            ouverts: Vec::new(),
+            image_part: false,
+            png_vu: None,
+            corrige: None,
             paused: false,
             focus_search: true,
             scroll_to_sel: false,
@@ -402,25 +460,48 @@ impl App {
             a.saver.touch(); // le fichier de réglages perd l'ancien champ `sombre`
         }
         a.relire_reglages();
-        a.ouvrir_base();
+        if !en_vrai() || socle::testmode::enabled() {
+            a.ouvrir_base();
+        } else {
+            a.ouvrir_en_fond();
+        }
         a
+    }
+
+    /// Au démarrage : l'icône et les raccourcis n'attendent pas la lecture d'un long historique.
+    fn ouvrir_en_fond(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (dir, wake) = (self.dir.clone(), self.wake.clone());
+        self.base = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(charger_base(&dir));
+            wake(Job::Base);
+        });
+    }
+
+    /// Attend la fin de l'ouverture en cours, puis range les copies reçues entre-temps.
+    pub fn attendre_base(&mut self) {
+        let Some(rx) = self.base.take() else { return };
+        match rx.recv() {
+            Ok(r) => self.installer_base(r),
+            Err(_) => self.ouvrir_base(), // le fil est mort : on réessaie ici
+        }
+        for c in std::mem::take(&mut self.arrivees) {
+            self.on_copied(c);
+        }
     }
 
     /// Ouvre l'historique : au démarrage, puis de temps en temps tant qu'il est illisible (un antivirus
     /// ou une sauvegarde peut le tenir un moment).
     fn ouvrir_base(&mut self) {
+        let r = charger_base(&self.dir);
+        self.installer_base(r);
+    }
+
+    fn installer_base(&mut self, r: Result<Store, String>) {
         self.essai_base = Instant::now();
-        match Store::open(&self.dir) {
-            Ok(mut st) => {
-                // la détection des secrets a changé : une seule fois, revoir ce qui est déjà gardé
-                let vu = self.dir.join("secrets-2");
-                if !vu.exists() && std::fs::write(&vu, b"").is_ok() {
-                    st.reclasser(|e| match e.kind {
-                        Kind::Text => secrets::is_secret(&e.text),
-                        Kind::Image => secrets::contient_secret(&e.text),
-                        Kind::Files => false,
-                    });
-                }
+        match r {
+            Ok(st) => {
                 // images dont le texte n'a pas encore été lu (appli fermée pendant la lecture)
                 if self.s.ocr {
                     st.entries.iter().filter(|e| e.kind == Kind::Image && !e.ocr_done).take(200).for_each(|e| self.fonds.lire(e.id));
@@ -461,16 +542,34 @@ impl App {
 
     /// Quand revenir faire l'entretien, fenêtre cachée ou non.
     pub fn echeance(&self) -> Instant {
-        self.entretien
+        self.compteurs.echeance().map_or(self.entretien, |t| t.min(self.entretien))
+    }
+
+    /// Heure venue : écrire les compteurs, ou tout l'entretien.
+    pub fn reveil(&mut self) {
+        let t = Instant::now();
+        if self.compteurs.echeance().is_some_and(|e| e <= t) {
+            if let Some(f) = self.compteurs.ecriture() {
+                std::thread::spawn(f);
+            }
+        }
+        if self.entretien <= t {
+            self.entretenir();
+        }
     }
 
     pub fn entretenir(&mut self) {
         self.entretien = Instant::now() + ENTRETIEN;
+        self.attendre_base();
         if self.store.is_none() {
             self.ouvrir_base();
         }
         if let Some(st) = self.store.as_mut() {
             st.reessayer();
+            st.noter_remontees();
+            if !self.visible && st.gonfle() {
+                let _ = st.compact();
+            }
         }
         self.retention();
         self.vider_exports(Duration::from_secs(600));
@@ -518,6 +617,18 @@ impl App {
         }
     }
 
+    /// La fenêtre a été déplacée ou redimensionnée : elle reviendra là sur cet écran.
+    pub fn retenir_place(&mut self, ecran: String, r: [i32; 5]) {
+        self.s.places.insert(ecran, r);
+        self.saver.touch();
+        self.ecrire_reglages();
+    }
+
+    /// Fond, encre et liseré d'une petite fenêtre posée à l'écran.
+    pub fn couleurs_vignette(&self) -> (Color32, Color32, [u8; 3]) {
+        (self.opaque.surface, self.opaque.accent, self.bord_vignette())
+    }
+
     fn ecrire_reglages(&mut self) {
         self.relire_reglages();
         let _ = self.saver.flush(nom_reglages(), &self.s); // un refus est dit par `take_error`
@@ -551,8 +662,6 @@ impl App {
         self.cacher_partages();
         self.out.partages = true;
         crate::watch::reconfigurer(self.config_veille());
-        self.retenu = None;
-        self.retention();
     }
 
     pub fn save_settings(&mut self) {
@@ -572,8 +681,10 @@ impl App {
         self.scroll_to_sel = true;
         self.jour_vu = None;
         self.detail = false;
+        self.corrige = None;
         self.apparence = false;
         self.zero = false;
+        self.attendre_base();
         if self.store.is_none() {
             self.ouvrir_base();
         }
@@ -659,6 +770,9 @@ impl App {
         if secrets::navigation_privee(&c.src, &c.title) || self.s.apps_exclues.iter().any(|x| x.eq_ignore_ascii_case(&c.src)) {
             return;
         }
+        if self.base.is_some() {
+            return self.arrivees.push(c); // l'historique s'ouvre encore
+        }
         if self.store.is_none() && self.essai_base.elapsed() > Duration::from_secs(10) {
             self.ouvrir_base();
         }
@@ -692,7 +806,7 @@ impl App {
                 e.kind = Kind::Image;
                 e.w = w;
                 e.h = h;
-                e.hash = store::hash(&rgba) ^ ((w as u64) << 32 | h as u64);
+                e.hash = if c.empreinte != 0 { c.empreinte } else { store::hash_image(&rgba, w, h) };
                 image = Some(Arc::new((rgba, w, h)));
             }
         }
@@ -702,7 +816,7 @@ impl App {
         let a_ecrire = image.filter(|_| new || !st.a_image(id));
         let lire = self.s.ocr && st.get(id).is_some_and(|e| !e.ocr_done);
         if new && !secret {
-            store::count(&self.dir, false);
+            self.compteurs.ajouter(false);
         }
         // une copie secrète n'entre jamais dans la file : elle serait collée sans qu'on l'ait révélée
         if let (false, Some(q)) = (secret, self.file.as_mut()) {
@@ -767,6 +881,21 @@ impl App {
                 }
             }
             Job::Shot(Some(shot)) => self.open_editor(shot, None),
+            Job::Base => self.attendre_base(),
+            Job::Capture => self.recevoir_capture(),
+            Job::Image(id, coller, r) => {
+                self.image_part = false;
+                match r {
+                    Ok(()) => {
+                        if let Some(st) = self.store.as_mut() {
+                            st.remonter(id);
+                        }
+                        self.effacer_plus_tard(id);
+                        if coller { self.out.coller = true } else { self.copied() }
+                    }
+                    Err(m) => self.toast(m, true),
+                }
+            }
             // annulée : la fenêtre est déjà cachée (un `hide` en attente refermerait la prochaine ouverture)
             Job::Shot(None) => {}
             Job::Info(m, err) => self.toast(m, err),
@@ -820,23 +949,19 @@ impl App {
         if !cherche {
             comptes[5] = st.entries.iter().filter(|e| e.pinned).count();
         }
+        // jour de chaque entrée, tiré du compte par jour : demander la date à Windows coûte cher sur des milliers
+        let dates: Vec<NaiveDate> = self.jours.iter().flat_map(|&(d, n)| std::iter::repeat_n(d, n)).collect();
         // dans l'ordre de la recherche (le plus pertinent d'abord), sinon du plus récent au plus ancien
-        let v: Vec<(NaiveDate, usize)> = if !cherche && self.filter == 5 {
-            (0..st.entries.len()).filter(|&i| st.entries[i].pinned).map(|i| (cartes::jour(st.entries[i].t), i)).collect()
+        let v: Vec<(NaiveDate, usize, Genre)> = if !cherche && self.filter == 5 {
+            (0..st.entries.len()).filter(|&i| st.entries[i].pinned).map(|i| (dates[i], i, self.index.genre(&st.entries[i]))).collect()
         } else {
-            portee.iter().zip(&genres).filter(|&(&i, &g)| garde(self.filter, &st.entries[i], g)).map(|(&i, _)| (if cherche { cartes::jour(st.entries[i].t) } else { jour }, i)).collect()
+            portee.iter().zip(&genres).filter(|&(&i, &g)| garde(self.filter, &st.entries[i], g)).map(|(&i, &g)| (if cherche { dates[i] } else { jour }, i, g)).collect()
         };
-        self.results = v.iter().map(|&(_, i)| st.entries[i].id).collect();
-        self.infos = v
-            .iter()
-            .map(|&(d, i)| {
-                let e = &st.entries[i];
-                let g = self.index.genre(e);
-                (g, cartes::hauteur(g, e), d, i)
-            })
-            .collect();
+        self.results = v.iter().map(|&(_, i, _)| st.entries[i].id).collect();
+        self.places = None;
+        self.infos = v.iter().map(|&(d, i, g)| (g, cartes::hauteur(g, &st.entries[i]), d, i)).collect();
         self.sections.clear();
-        for (k, &(d, _)) in v.iter().enumerate() {
+        for (k, &(d, ..)) in v.iter().enumerate() {
             match self.sections.last_mut() {
                 Some(s) if cherche || s.0 == d => s.2 = k + 1,
                 _ => self.sections.push((d, k, k + 1)),
@@ -883,6 +1008,29 @@ impl App {
         }
     }
 
+    /// Une image de l'historique est lue et mise dans le presse-papiers sans figer la fenêtre. Faux : ce n'est
+    /// pas une image seule, à faire ici.
+    fn image_en_fond(&mut self, ids: &[u64], coller: bool) -> bool {
+        let &[id] = ids else { return false };
+        let Some(secret) = self.store.as_ref().and_then(|s| s.get(id)).filter(|e| e.kind == Kind::Image).map(|e| e.secret) else { return false };
+        if std::mem::replace(&mut self.image_part, true) {
+            return true;
+        }
+        let (dir, wake, hwnd) = (self.dir.clone(), self.wake.clone(), self.hwnd);
+        self.fonds.lancer_travail(move || {
+            let r = store::ImageReader::new(&dir).and_then(|r| r.load(id)).and_then(|(px, w, h)| clip::write_image(hwnd as _, &px, w, h, secret));
+            wake(Job::Image(id, coller, r));
+        });
+        true
+    }
+
+    /// Un secret copié ne reste que 30 s dans le presse-papiers.
+    fn effacer_plus_tard(&self, id: u64) {
+        if self.s.effacer_secrets_30s && self.store.as_ref().and_then(|s| s.get(id)).is_some_and(|e| e.masquee()) {
+            crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
+        }
+    }
+
     /// Met une entrée dans le presse-papiers (`false` : entrée disparue).
     fn ecrire_entree(&mut self, id: u64, tf: Option<transform::Transform>) -> Result<bool, String> {
         let Some(st) = self.store.as_ref() else { return Ok(false) };
@@ -900,11 +1048,9 @@ impl App {
         };
         clip::write(self.hwnd as _, &data, e.secret)?;
         if let Some(st) = self.store.as_mut() {
-            st.update(id, true, |_| {});
+            st.remonter(id);
         }
-        if e.masquee() && self.s.effacer_secrets_30s {
-            crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
-        }
+        self.effacer_plus_tard(id);
         Ok(true)
     }
 
@@ -922,6 +1068,9 @@ impl App {
             if self.s.coller_direct && !self.out.hide {
                 self.toast(tr!("Secret copié, pas collé (révéler : Ctrl+R)"), false);
             }
+            return;
+        }
+        if self.image_en_fond(ids, true) {
             return;
         }
         match self.ecrire(ids) {
@@ -1065,6 +1214,109 @@ impl App {
         }
     }
 
+    /// Miniatures : on garde les cent dernières vues, ou (fenêtre cachée) celles qu'on avait sous les yeux.
+    fn alleger(&mut self, cachee: bool) {
+        let max = if cachee { 0 } else { 100 };
+        if self.thumbs.len() <= max + max / 2 {
+            return;
+        }
+        let vue = |id: &u64| self.thumbs_vues.get(id).copied().unwrap_or(0);
+        let mut v: Vec<u64> = self.thumbs.keys().copied().filter(|i| vue(i) != self.image_n).collect();
+        v.sort_by_key(vue);
+        v.truncate(self.thumbs.len().saturating_sub(max));
+        for id in v {
+            self.thumbs.remove(&id);
+            self.thumbs_vues.remove(&id);
+        }
+    }
+
+    /// La fenêtre vient de se cacher : l'image en grand et les miniatures hors de vue rendent leur mémoire.
+    pub fn cachee(&mut self) {
+        self.preview = None;
+        self.preview_wanted = 0;
+        self.alleger(true);
+    }
+
+    /// Ouvre un lien dans le navigateur, ou les fichiers copiés avec leur programme. Un programme n'est
+    /// jamais lancé d'ici : il est montré dans son dossier.
+    fn ouvrir(&mut self, o: Ouvrable) {
+        let mut lances = Vec::new();
+        match o {
+            Ouvrable::Lien(u) => lances.push(u),
+            Ouvrable::Fichiers(v) => {
+                for p in v.into_iter().take(10) {
+                    if !p.exists() {
+                        self.toast(tr!("Introuvable : {p}", p = p.display()), true);
+                    } else if programme(&p) {
+                        lances.push(format!("/select,\"{}\"", p.display()));
+                    } else {
+                        lances.push(format!("\"{}\"", p.display()));
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        self.ouverts.extend(lances);
+        #[cfg(not(test))]
+        for l in lances.into_iter().filter(|_| !socle::testmode::enabled()) {
+            use std::os::windows::process::CommandExt;
+            match l.strip_prefix('"').or(l.strip_prefix("/select")) {
+                Some(_) => drop(crate::sans_console("explorer.exe").raw_arg(l).spawn()),
+                None => snip::ouvrir_adresse(&l),
+            }
+        }
+    }
+
+    /// L'image choisie, en PNG dans le dossier des captures.
+    fn enregistrer_png(&mut self, id: u64) {
+        let Some(e) = self.store.as_ref().and_then(|s| s.get(id)).filter(|e| e.kind == Kind::Image) else { return };
+        if self.png_vu.is_some_and(|(i, t)| i == id && t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        let p = self.nom_image(e.created, e.src == "Capture");
+        self.png_vu = Some((id, Instant::now()));
+        let (dir, wake) = (self.dir.clone(), self.wake.clone());
+        self.fonds.lancer_travail(move || {
+            let ecrire = || {
+                let png = store::ImageReader::new(&dir)?.png(id)?;
+                p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&p, png)).map_err(|e| {
+                    let _ = std::fs::remove_file(&p);
+                    e.to_string()
+                })
+            };
+            let r = ecrire().map(|_| p.clone());
+            wake(Job::Fichier(id, r));
+        });
+    }
+
+    /// Corriger le texte choisi, dans l'aperçu ; l'original n'est pas touché.
+    fn corriger(&mut self) {
+        let Some(e) = self.selected().filter(|e| e.kind == Kind::Text) else { return };
+        let (id, masque, texte) = (e.id, e.masquee() && !self.revealed.contains(&e.id), e.text.clone());
+        if masque {
+            return self.toast(tr!("Secret masqué (révéler : Ctrl+R)"), true);
+        }
+        (self.corrige, self.detail) = (Some((id, texte)), true);
+        self.multi.clear();
+    }
+
+    /// Fin de la correction : le texte corrigé devient une entrée, collée ou copiée.
+    fn corrige_fini(&mut self, coller: bool) {
+        let Some((id, t)) = self.corrige.take() else { return };
+        let Some(st) = self.store.as_mut() else { return };
+        let pareil = st.get(id).is_none_or(|e| e.text == t);
+        let id = if pareil || t.trim().is_empty() {
+            id
+        } else {
+            let quand = now();
+            let src = st.get(id).map(|e| e.src.clone()).unwrap_or_default();
+            st.add(Entry { t: quand, created: quand, src, secret: secrets::is_secret(&t), hash: store::hash(t.as_bytes()), text: t, ..Default::default() }).0
+        };
+        self.revealed.insert(id); // on vient de le lire en entier
+        self.detail = false;
+        if coller { self.coller(&[id]) } else { self.copy_many(&[id]) }
+    }
+
     /// Entrées visées : la multi-sélection si elle existe, sinon l'entrée choisie.
     fn targets(&self) -> Vec<u64> {
         if self.multi.is_empty() { self.results.get(self.sel).copied().into_iter().collect() } else { self.multi.clone() }
@@ -1078,9 +1330,9 @@ impl App {
         if p.exists() {
             return Ok(p);
         }
-        let (rgba, w, h) = self.store.as_ref().ok_or(tr!("historique fermé"))?.load_image(e.id)?;
+        let png = self.store.as_ref().ok_or(tr!("historique fermé"))?.png(e.id)?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        image::save_buffer(&p, &rgba, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+        std::fs::write(&p, png).map_err(|e| e.to_string())?;
         Ok(p)
     }
 
@@ -1101,6 +1353,9 @@ impl App {
 
     /// Copie plusieurs entrées : textes fusionnés (une ligne entre chaque), ou fichiers si images/fichiers.
     fn copy_many(&mut self, ids: &[u64]) {
+        if self.image_en_fond(ids, false) {
+            return;
+        }
         match self.ecrire(ids) {
             Ok(true) => self.copied(),
             Ok(false) => {}
@@ -1172,6 +1427,9 @@ impl App {
             Command::new("supprimer", tr!("Supprimer")).group(tr!("Entrée")).keys("Suppr").icon(Icon::Trash).enabled(e.is_some()),
             Command::new("reveler", tr!("Révéler")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.masquee())),
             Command::new("ocr", tr!("Copier le texte")).group(tr!("Entrée")).keys("Ctrl+Maj+C").icon(Icon::TextFile).enabled(e.is_some_and(|e| e.kind == Kind::Image && !e.text.trim().is_empty())),
+            Command::new("ouvrir", tr!("Ouvrir")).group(tr!("Entrée")).keys("Ctrl+Entrée").icon(Icon::Open).enabled(e.is_some_and(|e| ouvrable(e).is_some())),
+            Command::new("corriger", tr!("Corriger le texte")).group(tr!("Entrée")).keys("F2").icon(Icon::Edit).enabled(e.is_some_and(|e| e.kind == Kind::Text)),
+            Command::new("enregistrer", tr!("Enregistrer en PNG")).group(tr!("Entrée")).keys("Ctrl+S").icon(Icon::Save).enabled(e.is_some_and(|e| e.kind == Kind::Image)),
             Command::new("explorer", tr!("Ouvrir le dossier")).group(tr!("Entrée")).keys("Ctrl+E").icon(Icon::Folder).enabled(e.is_some_and(|e| Self::file_of(e).is_some())),
             Command::new("file", coche(tr!("File de collage"), self.file.is_some())).group("Clip").keys("Ctrl+Q").icon(Icon::ListView),
             Command::new("epingler_ecran", tr!("Épingler à l'écran")).group(tr!("Entrée")).keys("Ctrl+Maj+P").icon(Icon::Mini).enabled(e.is_some()),
@@ -1197,6 +1455,9 @@ impl App {
             Command::new("demarrage", coche(tr!("Démarrer avec Windows"), self.s.demarrage_windows)).group("Clip").icon(Icon::Power),
             Command::new("quitter", tr!("Quitter Clip")).group("Clip").icon(Icon::Close),
         ];
+        if let Some(a) = e.filter(|e| !e.src.is_empty() && e.src != "Capture").map(|e| src_label(&e.src)) {
+            v.push(Command::new("ignorer", tr!("Ne plus garder depuis {a}", a = a)).group(tr!("Entrée")).icon(Icon::Block));
+        }
         if !self.s.coller_direct {
             v.retain(|c| c.id != "copier"); // Entrée copie déjà : une seule ligne
         }
@@ -1221,6 +1482,30 @@ impl App {
         }
         match id {
             "agrandir" => self.detail = sel.is_some() && !self.detail,
+            "ouvrir" => {
+                if let Some(o) = self.selected().map(ouvrable) {
+                    match o {
+                        Some(o) => self.ouvrir(o),
+                        None => self.toast(tr!("Rien à ouvrir"), false),
+                    }
+                }
+            }
+            "corriger" => self.corriger(),
+            "enregistrer" => {
+                if let Some(i) = sel {
+                    self.enregistrer_png(i)
+                }
+            }
+            "ignorer" => {
+                let src = self.selected().map(|e| e.src.clone()).filter(|s| !s.is_empty() && s != "Capture");
+                if let Some(s) = src {
+                    self.toast(tr!("Ignorée : {a}", a = src_label(&s)), false);
+                    if !self.s.apps_exclues.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                        self.s.apps_exclues.push(s);
+                        self.saver.touch();
+                    }
+                }
+            }
             "tableaux" => self.ouvrir_planche(),
             "file" => self.basculer_file(),
             "epingler_ecran" => {
@@ -1351,6 +1636,8 @@ impl App {
 
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
+        self.alleger(false);
+        self.image_n += 1;
         self.hab.debut(ctx);
         self.couleurs(ctx);
         if !self.scene && socle::testmode::enabled() {
@@ -1513,6 +1800,34 @@ pub fn one_line(t: &str) -> String {
     t.split_whitespace().take(60).collect::<Vec<_>>().join(" ").chars().take(300).collect()
 }
 
+/// Ce qu'une entrée peut ouvrir.
+enum Ouvrable {
+    Lien(String),
+    Fichiers(Vec<PathBuf>),
+}
+
+fn ouvrable(e: &Entry) -> Option<Ouvrable> {
+    match e.kind {
+        Kind::Text if !e.secret => {
+            let t = e.text.trim();
+            let t = if t.to_ascii_lowercase().starts_with("www.") { format!("https://{t}") } else { t.to_string() };
+            crate::qr::adresse_ouvrable(&t).map(|u| Ouvrable::Lien(u.to_string()))
+        }
+        Kind::Files => Some(Ouvrable::Fichiers(e.text.lines().map(PathBuf::from).collect())),
+        Kind::Image if !e.path.is_empty() => Some(Ouvrable::Fichiers(vec![PathBuf::from(&e.path)])),
+        _ => None,
+    }
+}
+
+/// Fichier qui s'exécute quand on l'ouvre.
+fn programme(p: &std::path::Path) -> bool {
+    const EXECUTES: &[&str] = &[
+        "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp", "msix", "appx", "scr", "pif", "cpl", "lnk", "url", "reg", "jar", "py", "pyw", "scf", "inf", "application",
+        "gadget", "msc", "chm", "library-ms", "search-ms", "settingcontent-ms", "appref-ms", "xll", "rdp", "ps1xml", "psc1", "ws", "shb", "shs", "theme", "themepack",
+    ];
+    p.extension().is_some_and(|e| EXECUTES.contains(&e.to_string_lossy().trim_end_matches([' ', '.']).to_ascii_lowercase().as_str()))
+}
+
 fn human(b: u64) -> String {
     match b {
         0 => String::new(),
@@ -1520,6 +1835,20 @@ fn human(b: u64) -> String {
         b if b < 1 << 20 => tr!("{v} Ko", v = format!("{:.0}", b as f64 / 1024.0)),
         b => tr!("{v} Mo", v = format!("{:.1}", b as f64 / 1048576.0)),
     }
+}
+
+/// Ouvre l'historique et revoit une fois ses secrets (la détection a changé en 0.15).
+fn charger_base(dir: &std::path::Path) -> Result<Store, String> {
+    let mut st = Store::open(dir)?;
+    let vu = dir.join("secrets-2");
+    if !vu.exists() && std::fs::write(&vu, b"").is_ok() {
+        st.reclasser(|e| match e.kind {
+            Kind::Text => secrets::is_secret(&e.text),
+            Kind::Image => secrets::contient_secret(&e.text),
+            Kind::Files => false,
+        });
+    }
+    Ok(st)
 }
 
 /// Dossier « Captures » du dossier Images de Windows, même déplacé ; jamais le vrai pendant un essai.
@@ -1552,6 +1881,8 @@ fn ecrire_png(p: &std::path::Path, rgba: &[u8], w: u32, h: u32) -> Result<(), St
 
 #[cfg(test)]
 mod mesures;
+#[cfg(test)]
+mod tests_confort;
 #[cfg(test)]
 mod tests_defauts;
 
@@ -1722,7 +2053,7 @@ mod tests_v2 {
     #[test]
     fn file_de_collage() {
         let (_ctx, mut a) = app("file");
-        let copie = |a: &mut App, t: &str| a.on_copied(clip::Copied { data: Data::Text(t.into()), src: "essai.exe".into(), title: String::new() });
+        let copie = |a: &mut App, t: &str| a.on_copied(clip::Copied { data: Data::Text(t.into()), src: "essai.exe".into(), title: String::new(), empreinte: 0 });
         copie(&mut a, "avant la file");
         a.basculer_file();
         for t in ["un", "deux", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "trois"] {

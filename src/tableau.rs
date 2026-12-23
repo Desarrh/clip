@@ -23,12 +23,25 @@ pub enum Contenu {
     Trait { pts: Vec<f32>, couleur: [u8; 4], largeur: f32, sw: f32, sh: f32 },
 }
 
+/// Un nombre infini s'écrit `null` : lu comme 0, sinon tout le tableau serait illisible.
+fn nombre<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or(0.0))
+}
+
+fn nombres<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f32; 3], D::Error> {
+    Ok(<[Option<f32>; 3]>::deserialize(d)?.map(|x| x.unwrap_or(0.0)))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Item {
     pub id: u64,
+    #[serde(deserialize_with = "nombre")]
     pub x: f32,
+    #[serde(deserialize_with = "nombre")]
     pub y: f32,
+    #[serde(deserialize_with = "nombre")]
     pub w: f32,
+    #[serde(deserialize_with = "nombre")]
     pub h: f32,
     pub c: Contenu,
 }
@@ -42,6 +55,7 @@ pub struct Tableau {
     /// prochain identifiant d'élément
     pub suivant: u64,
     /// vue à la fermeture : coin haut-gauche visible (monde) et zoom
+    #[serde(deserialize_with = "nombres")]
     pub vue: [f32; 3],
 }
 
@@ -203,6 +217,47 @@ impl Camera {
     }
 }
 
+/// Les seuls points utiles d'un trait à l'écran : la ligne obtenue reste à `tol` pixel près de l'originale.
+/// Depuis le dernier point gardé, on retient les directions qui passent assez près de tous les suivants ;
+/// quand un point n'en laisse aucune, le précédent est gardé et on repart de lui.
+fn simplifier(points: impl Iterator<Item = Pos2>, tol: f32) -> Vec<Pos2> {
+    let mut v: Vec<Pos2> = Vec::new();
+    let (mut avant, mut axe, mut bas, mut haut, mut loin) = (None::<Pos2>, Vec2::ZERO, 0.0f32, 0.0f32, 0.0f32);
+    for p in points {
+        let Some(&a) = v.last() else {
+            v.push(p);
+            continue;
+        };
+        let partir = |de: Pos2| {
+            let d = p - de;
+            let long = d.length();
+            let o = (tol / long.max(1e-3)).min(1.0).asin();
+            if long < 0.7 { (Vec2::ZERO, 0.0, 0.0, 0.0) } else { (d / long, -o, o, long) }
+        };
+        let d = p - a;
+        let long = d.length();
+        if axe == Vec2::ZERO {
+            (axe, bas, haut, loin) = partir(a);
+        } else {
+            let angle = (axe.x * d.y - axe.y * d.x).atan2(axe.dot(d));
+            // hors du couloir, ou le trait revient sur ses pas
+            if long + tol < loin || angle < bas || angle > haut {
+                let q = avant.unwrap_or(p);
+                v.push(q);
+                (axe, bas, haut, loin) = partir(q);
+            } else {
+                let o = (tol / long.max(1e-3)).min(1.0).asin();
+                (bas, haut, loin) = (bas.max(angle - o), haut.min(angle + o), loin.max(long));
+            }
+        }
+        avant = Some(p);
+    }
+    if let Some(p) = avant.filter(|p| v.last() != Some(p)) {
+        v.push(p);
+    }
+    v
+}
+
 /// Dessine les éléments visibles dans `vis` (écran). `texture` donne l'image d'un élément si elle
 /// est chargée ; `saut` : élément en cours d'édition, dessiné par l'interface.
 pub fn peindre(p: &egui::Painter, cam: &Camera, t: &Tableau, vis: Rect, texture: &dyn Fn(u64) -> Option<egui::TextureId>, vide: Color32, sombre: bool, saut: Option<u64>) {
@@ -236,21 +291,7 @@ pub fn peindre(p: &egui::Painter, cam: &Camera, t: &Tableau, vis: Rect, texture:
             Contenu::Trait { couleur: c, .. } => {
                 let col = couleur(*c);
                 let ep = (it.largeur() * cam.z).max(1.0);
-                // on ne garde qu'un point par pixel : un long trait ne coûte pas plus cher qu'un court
-                let mut pts: Vec<Pos2> = Vec::new();
-                let mut dernier = None;
-                for q in it.points() {
-                    let s = cam.ecran(q);
-                    if pts.last().is_none_or(|l| l.distance_sq(s) >= 1.4) {
-                        pts.push(s);
-                    }
-                    dernier = Some(s);
-                }
-                if let (Some(d), Some(l)) = (dernier, pts.last().copied()) {
-                    if d != l {
-                        pts.push(d);
-                    }
-                }
+                let pts = simplifier(it.points().map(|q| cam.ecran(q)), 0.3);
                 if pts.len() >= 2 {
                     p.add(egui::Shape::line(pts.clone(), egui::Stroke::new(ep, col)));
                 }
@@ -438,7 +479,9 @@ impl Magasin {
         if let Ok(d) = std::fs::read_dir(self.dir.join("img")) {
             for e in d.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.starts_with(&prefixe) && !utiles.contains(&n) {
+                // un fichier provisoire récent : une image que l'ouvrier est en train d'écrire
+                let en_cours = !n.ends_with(".bin") && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() < 3600));
+                if n.starts_with(&prefixe) && !utiles.contains(&n) && !en_cours {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -473,6 +516,35 @@ mod tests {
     fn magasin(nom: &str) -> Magasin {
         let d = crate::store::tests::tmp(nom);
         Magasin::ouvrir(&d).unwrap()
+    }
+
+    /// Un tableau enregistré avant d'avoir été dessiné avait une vue infinie, et ne se rouvrait plus.
+    #[test]
+    fn nombre_infini_relu() {
+        let m = magasin("infini");
+        let mut t = Tableau::nouveau("essai".into());
+        let id = t.id_suivant();
+        t.items.push(Item { id, x: f32::NAN, y: 5.0, w: 10.0, h: f32::INFINITY, c: Contenu::Texte { texte: "gardé".into(), taille: 14.0, couleur: [0, 0, 0, 255] } });
+        t.vue = [f32::INFINITY, f32::INFINITY, 1.0];
+        m.enregistrer(7, &t).unwrap();
+        let lu = m.charger(7).unwrap();
+        assert_eq!((lu.vue, lu.items[0].x, lu.items[0].y), ([0.0, 0.0, 1.0], 0.0, 5.0));
+        assert!(matches!(&lu.items[0].c, Contenu::Texte { texte, .. } if texte == "gardé"));
+    }
+
+    /// Le trait simplifié reste à un tiers de pixel de l'original, et ne revient pas en arrière.
+    #[test]
+    fn trait_simplifie() {
+        let courbe: Vec<Pos2> = (0..250).map(|i| pos2(i as f32 * 2.0, (i as f32 * 0.05).sin() * 60.0 + (i as f32 * 0.31).cos() * 4.0)).collect();
+        let retour: Vec<Pos2> = [0.0, 10.0, 20.0, 30.0, 20.0, 10.0, 5.0].iter().map(|x| pos2(*x, 0.0)).collect();
+        for pts in [courbe, retour] {
+            let s = simplifier(pts.iter().copied(), 0.3);
+            assert!(s.first() == pts.first() && s.last() == pts.last());
+            let ecart = pts.iter().map(|p| s.windows(2).map(|w| dist_segment(*p, w[0], w[1])).fold(f32::MAX, f32::min)).fold(0.0, f32::max);
+            assert!(ecart < 0.7, "{ecart}");
+            eprintln!("trait : {} points gardés sur {}", s.len(), pts.len());
+        }
+        assert_eq!(simplifier([pos2(1.0, 1.0)].into_iter(), 0.3).len(), 1);
     }
 
     #[test]

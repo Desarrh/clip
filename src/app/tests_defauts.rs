@@ -6,9 +6,9 @@ use crate::clip::Copied;
 use egui::{Key, Modifiers, pos2};
 use std::sync::Mutex;
 
-type Jobs = Arc<Mutex<Vec<Job>>>;
+pub(super) type Jobs = Arc<Mutex<Vec<Job>>>;
 
-fn app(nom: &str) -> (egui::Context, App, Jobs) {
+pub(super) fn app(nom: &str) -> (egui::Context, App, Jobs) {
     app_dans(store::tests::tmp(nom))
 }
 
@@ -20,7 +20,7 @@ fn app_dans(dir: PathBuf) -> (egui::Context, App, Jobs) {
     (ctx, a, jobs)
 }
 
-fn image(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) -> egui::PlatformOutput {
+pub(super) fn image(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) -> egui::PlatformOutput {
     let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))), events, ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| a.frame(ui));
     out.textures_delta.clear();
@@ -28,22 +28,22 @@ fn image(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) -> egui::Pl
     out.platform_output
 }
 
-fn touche(k: Key, m: Modifiers) -> Vec<egui::Event> {
+pub(super) fn touche(k: Key, m: Modifiers) -> Vec<egui::Event> {
     vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m }]
 }
 
-fn copie(a: &mut App, t: &str) -> u64 {
-    a.on_copied(Copied { data: Data::Text(t.into()), src: "bloc.exe".into(), title: String::new() });
+pub(super) fn copie(a: &mut App, t: &str) -> u64 {
+    a.on_copied(Copied { data: Data::Text(t.into()), src: "bloc.exe".into(), title: String::new(), empreinte: 0 });
     a.store.as_ref().unwrap().entries[0].id
 }
 
-fn copie_image(a: &mut App, w: u32, h: u32, v: u8) -> u64 {
-    a.on_copied(Copied { data: Data::Image { rgba: [v, 90, 200, 255].repeat((w * h) as usize), w, h }, src: "bloc.exe".into(), title: String::new() });
+pub(super) fn copie_image(a: &mut App, w: u32, h: u32, v: u8) -> u64 {
+    a.on_copied(Copied { data: Data::Image { rgba: [v, 90, 200, 255].repeat((w * h) as usize), w, h }, src: "bloc.exe".into(), title: String::new(), empreinte: 0 });
     a.store.as_ref().unwrap().entries[0].id
 }
 
 /// Fait passer à l'appli ce que les fils de fond ont fini, jusqu'à ce que `fini` soit vrai.
-fn attendre(a: &mut App, jobs: &Jobs, mut fini: impl FnMut(&mut App) -> bool) {
+pub(super) fn attendre(a: &mut App, jobs: &Jobs, mut fini: impl FnMut(&mut App) -> bool) {
     let t = Instant::now();
     loop {
         let v = std::mem::take(&mut *jobs.lock().unwrap());
@@ -56,11 +56,11 @@ fn attendre(a: &mut App, jobs: &Jobs, mut fini: impl FnMut(&mut App) -> bool) {
     }
 }
 
-fn ecrits() -> Vec<(u32, Vec<u8>, bool)> {
-    clip::ECRIT.with(|e| std::mem::take(&mut *e.borrow_mut()))
+pub(super) fn ecrits(a: &App) -> clip::Ecrit {
+    clip::ECRIT.lock().unwrap().remove(&a.hwnd).unwrap_or_default()
 }
 
-fn texte_ecrit(e: &(u32, Vec<u8>, bool)) -> String {
+pub(super) fn texte_ecrit(e: &(u32, Vec<u8>, bool)) -> String {
     let u: Vec<u16> = e.1.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
     String::from_utf16_lossy(&u).trim_end_matches('\0').to_string()
 }
@@ -77,7 +77,7 @@ fn d01_entree_prend_le_bon_texte() {
     image(&ctx, &mut a, vec![]);
     assert_eq!(a.results.len(), 2);
     image(&ctx, &mut a, touche(Key::Enter, Modifiers::NONE));
-    assert_eq!(texte_ecrit(&ecrits()[0]), "Ta facture de novembre");
+    assert_eq!(texte_ecrit(&ecrits(&a)[0]), "Ta facture de novembre");
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn d03_passage_choisi_dans_l_apercu() {
     }
     // sans rien choisir, Ctrl+C copie l'entrée
     image(&ctx, &mut a, vec![egui::Event::Copy]);
-    assert_eq!(texte_ecrit(&ecrits()[0]), "alpha beta gamma delta");
+    assert_eq!(texte_ecrit(&ecrits(&a)[0]), "alpha beta gamma delta");
     a.out.hide = false;
     a.detail = true;
     // on tire la souris sur le début du texte, puis Ctrl+C
@@ -100,7 +100,7 @@ fn d03_passage_choisi_dans_l_apercu() {
     image(&ctx, &mut a, vec![egui::Event::PointerMoved(pos2(120.0, 145.0))]);
     image(&ctx, &mut a, vec![bouton(120.0, 145.0, false)]);
     image(&ctx, &mut a, vec![egui::Event::Copy]);
-    let v = ecrits();
+    let v = ecrits(&a);
     let t = texte_ecrit(&v[0]);
     assert!(!t.is_empty() && t.len() < 22 && "alpha beta gamma delta".contains(&t), "passage : {t:?}");
 }
@@ -226,7 +226,7 @@ fn d15_historique_illisible() {
 #[test]
 fn d16_page_sur_la_navigation_privee() {
     let (_ctx, mut a, _) = app("d16");
-    let mut copie = |titre: &str, t: &str| a.on_copied(Copied { data: Data::Text(t.into()), src: "chrome.exe".into(), title: titre.into() });
+    let mut copie = |titre: &str, t: &str| a.on_copied(Copied { data: Data::Text(t.into()), src: "chrome.exe".into(), title: titre.into(), empreinte: 0 });
     copie("Le mode incognito expliqué - Google Chrome", "gardé");
     copie("Accueil - Google Chrome (Incognito)", "ignoré");
     let v: Vec<_> = a.store.as_ref().unwrap().entries.iter().map(|e| e.text.clone()).collect();
@@ -288,7 +288,7 @@ fn d19_reglages_changes_a_la_main() {
     a.save_settings();
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     assert_eq!((v["jours_texte"].as_i64(), v["fermer_apres_copie"].as_bool()), (Some(30), Some(true)));
-    a.on_copied(Copied { data: Data::Text("x".into()), src: "jeu.exe".into(), title: String::new() });
+    a.on_copied(Copied { data: Data::Text("x".into()), src: "jeu.exe".into(), title: String::new(), empreinte: 0 });
     assert!(a.store.as_ref().unwrap().entries.is_empty(), "appli exclue prise en compte sans relancer");
     // fichier coupé en deux : rien n'est perdu, ni dans Clip ni sur le disque
     std::thread::sleep(Duration::from_millis(20));
@@ -307,11 +307,11 @@ fn d20_echap_garde_la_capture() {
     let capture = |a: &mut App, v: u8| {
         a.on_job(Job::Shot(Some(Shot { rgba: vec![v; 64 * 48 * 4], w: 64, h: 48 })));
         image(&ctx, a, vec![]);
-        a.editor.as_mut().unwrap().marks.push(Mark { tool: Tool::Rect, a: pos2(5.0, 5.0), b: pos2(40.0, 30.0), texte: String::new() });
+        a.editor.as_mut().unwrap().marks.push(Mark { tool: Tool::Rect, a: pos2(5.0, 5.0), b: pos2(40.0, 30.0), texte: String::new(), encre: Default::default() });
     };
     capture(&mut a, 10);
     image(&ctx, &mut a, touche(Key::Escape, Modifiers::NONE));
-    assert!(a.editor.is_none() && ecrits().is_empty(), "gardée, pas copiée");
+    assert!(a.editor.is_none() && ecrits(&a).is_empty(), "gardée, pas copiée");
     assert_eq!(a.store.as_ref().unwrap().entries.len(), 1);
     capture(&mut a, 20);
     image(&ctx, &mut a, touche(Key::Escape, Modifiers::SHIFT));
@@ -413,6 +413,12 @@ fn compat_version_precedente() {
     st.update(ids[3], false, |e| e.pinned = true);
     st.update(img, false, |e| (e.text, e.ocr_done) = ("noisette lue dans l'image".into(), true));
     st.delete(ids[4]);
+    // un long texte recopié : remontée écrite sans lui (O7)
+    let long = "noisette et grand texte recopié ".repeat(400);
+    for i in 0..3 {
+        st.add(Entry { text: long.clone(), hash: 77, t: now() + i, created: now(), size: long.len() as u64, ..Default::default() });
+    }
+    st.noter_remontees();
     st.reclasser(|e| e.text.ends_with(" 5") || secrets::is_secret(&e.text));
     let lire = |dir: &std::path::Path| {
         let bac = dir.join("bac");
@@ -420,8 +426,8 @@ fn compat_version_precedente() {
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         v["resultats"].as_array().unwrap().len()
     };
-    // 30 textes, moins un supprimé et un masqué, plus l'image ; la clé reste cachée
-    assert_eq!(lire(&a.dir), 29);
+    // 30 textes, moins un supprimé et un masqué, plus l'image et le long texte ; la clé reste cachée
+    assert_eq!(lire(&a.dir), 30);
     a.store.as_mut().unwrap().compact().unwrap();
-    assert_eq!(lire(&a.dir), 29, "après compactage");
+    assert_eq!(lire(&a.dir), 30, "après compactage");
 }

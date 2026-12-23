@@ -54,6 +54,16 @@ impl Fonds {
         let _ = self.vignettes.send(id);
     }
 
+    /// Travail lancé à part, que quitter attend aussi.
+    pub fn lancer_travail(&self, travail: impl FnOnce() + Send + 'static) {
+        self.reste.ajouter(1);
+        let reste = self.reste.clone();
+        std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(travail));
+            reste.ajouter(-1);
+        });
+    }
+
     /// Avant de quitter : les images reçues sont toutes sur le disque (faux après `max`).
     pub fn attendre(&self, max: Duration) -> bool {
         let r = self.reste.0.lock().unwrap_or_else(|e| e.into_inner());
