@@ -91,23 +91,49 @@ pub fn window_title(w: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// Lit le presse-papiers. `None` : exclu, vide, ou écrit par nous (`own`).
-pub fn read(hwnd: HWND, own: &[HWND]) -> Option<Copied> {
+/// Une autre appli tient le presse-papiers : à relire un peu plus tard.
+#[derive(Debug)]
+pub struct Occupe;
+
+/// D'où vient la copie : exe et titre de la fenêtre, à demander tout de suite (elle peut changer).
+pub struct Origine {
+    pub src: String,
+    pub title: String,
+}
+
+/// `None` : écrit par nous (`own`).
+pub fn origine(own: &[HWND]) -> Option<Origine> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let (owner, fg) = unsafe { (GetClipboardOwner(), GetForegroundWindow()) };
+    if !owner.is_null() && own.contains(&owner) {
+        return None;
+    }
+    let s = exe_of_window(owner);
+    Some(Origine { src: if s.is_empty() { exe_of_window(fg) } else { s }, title: window_title(fg) })
+}
+
+/// Lit le presse-papiers (`Ok(None)` : vide, ou contenu à ne pas garder).
+pub fn read(hwnd: HWND) -> Result<Option<Data>, Occupe> {
+    if !open(hwnd) {
+        return Err(Occupe);
+    }
     unsafe {
-        let owner = GetClipboardOwner();
-        if !owner.is_null() && own.contains(&owner) {
-            return None;
-        }
-        let fg = GetForegroundWindow();
-        let src = { let s = exe_of_window(owner); if s.is_empty() { exe_of_window(fg) } else { s } };
-        let title = window_title(fg);
-        if !open(hwnd) {
-            return None;
-        }
         let data = if excluded() { None } else { read_open() };
         CloseClipboard();
-        Some(Copied { data: data?, src, title })
+        Ok(data)
+    }
+}
+
+/// Ce que Ctrl+V doit coller dans Clip lui-même.
+pub fn a_coller(hwnd: HWND) -> Option<Data> {
+    // essais : jamais le vrai presse-papiers de l'utilisateur
+    if cfg!(test) || socle::testmode::enabled() || !open(hwnd) {
+        return None;
+    }
+    unsafe {
+        let data = read_open();
+        CloseClipboard();
+        data
     }
 }
 
@@ -218,34 +244,54 @@ fn global(bytes: &[u8]) -> HANDLE {
     }
 }
 
+/// Comme `write` pour une image, sans en faire une copie de plus.
+pub fn write_image(hwnd: HWND, rgba: &[u8], w: u32, h: u32, secret: bool) -> Result<(), String> {
+    ecrire(hwnd, || vec![(CF_DIB as u32, dib(rgba, w, h))], secret)
+}
+
+/// DIB 32 bits, de haut en bas.
+fn dib(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(40 + rgba.len());
+    for v in [40u32, w, (-(h as i32)) as u32] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(1u16.to_le_bytes());
+    b.extend(32u16.to_le_bytes());
+    b.extend([0u8; 24]);
+    for p in rgba.chunks_exact(4) {
+        b.extend([p[2], p[1], p[0], p[3]]);
+    }
+    b
+}
+
 /// Remplace le presse-papiers. `hwnd` : une fenêtre à nous (le propriétaire, pour ignorer notre propre copie).
 /// `secret` : demande à Windows de ne le garder ni dans Win+V ni dans le cloud.
 pub fn write(hwnd: HWND, data: &Data, secret: bool) -> Result<(), String> {
+    let u16s = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect() };
+    let parts = || match data {
+        Data::Text(s) => vec![(CF_UNICODETEXT as u32, u16s(s))],
+        Data::Files(v) => vec![(CF_HDROP as u32, crate::drag::dropfiles(&v.iter().map(std::path::PathBuf::from).collect::<Vec<_>>())), (CF_UNICODETEXT as u32, u16s(&v.join("\r\n")))],
+        Data::Image { rgba, w, h } => vec![(CF_DIB as u32, dib(rgba, *w, *h))],
+    };
+    ecrire(hwnd, parts, secret)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// essais : ce qui serait parti dans le presse-papiers (format, octets, secret)
+    pub static ECRIT: std::cell::RefCell<Vec<(u32, Vec<u8>, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn ecrire(hwnd: HWND, parts: impl FnOnce() -> Vec<(u32, Vec<u8>)>, secret: bool) -> Result<(), String> {
+    #[cfg(test)]
+    ECRIT.with(|e| *e.borrow_mut() = parts().into_iter().map(|(f, b)| (f, b, secret)).collect());
     // essais : jamais le vrai presse-papiers de l'utilisateur
+    #[cfg(test)]
+    let parts = Vec::<(u32, Vec<u8>)>::new;
     if cfg!(test) || socle::testmode::enabled() {
         return Ok(());
     }
-    let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
-    match data {
-        Data::Text(s) => parts.push((CF_UNICODETEXT as u32, s.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect())),
-        Data::Files(v) => {
-            parts.push((CF_HDROP as u32, crate::drag::dropfiles(&v.iter().map(std::path::PathBuf::from).collect::<Vec<_>>())));
-            parts.push((CF_UNICODETEXT as u32, v.join("\r\n").encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect()));
-        }
-        Data::Image { rgba, w, h } => {
-            let mut b = Vec::with_capacity(40 + rgba.len());
-            for v in [40u32, *w, (-(*h as i32)) as u32] {
-                b.extend(v.to_le_bytes());
-            }
-            b.extend(1u16.to_le_bytes());
-            b.extend(32u16.to_le_bytes());
-            b.extend([0u8; 24]);
-            for p in rgba.chunks_exact(4) {
-                b.extend([p[2], p[1], p[0], p[3]]);
-            }
-            parts.push((CF_DIB as u32, b));
-        }
-    }
+    let mut parts = parts();
     if secret {
         for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
             parts.push((fmt(name), 0u32.to_le_bytes().to_vec()));
@@ -269,6 +315,23 @@ pub fn write(hwnd: HWND, data: &Data, secret: bool) -> Result<(), String> {
         CloseClipboard();
         if ok { Ok(()) } else { Err(socle::tr!("Copie refusée").into()) }
     }
+}
+
+/// Station de fenêtres isolée seulement (`watch::tests_station::station_isolee`).
+#[cfg(test)]
+pub fn poser_essai(hwnd: HWND, t: &str) {
+    unsafe {
+        assert!(open(hwnd));
+        EmptyClipboard();
+        let b: Vec<u8> = t.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect();
+        assert!(!SetClipboardData(CF_UNICODETEXT as u32, global(&b)).is_null());
+        CloseClipboard();
+    }
+}
+
+#[cfg(test)]
+pub fn lire_essai(hwnd: HWND) -> Option<Data> {
+    read(hwnd).ok().flatten()
 }
 
 /// Vide le presse-papiers si son contenu n'a pas changé depuis `seq` (effacement des secrets).

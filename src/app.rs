@@ -3,6 +3,7 @@
 
 mod editeur;
 mod fil;
+mod fond;
 mod planche;
 pub mod rapide;
 mod snip;
@@ -12,7 +13,7 @@ use crate::cartes::{self, Genre};
 use chrono::NaiveDate;
 use crate::clip::{self, Data};
 use crate::store::{self, Entry, Kind, Store};
-use crate::{secrets, transform};
+use crate::{recherche, secrets, transform};
 use egui::{Color32, Rect, Vec2, vec2};
 use serde::{Deserialize, Serialize};
 use socle::icons::Icon;
@@ -21,6 +22,7 @@ use socle::tr;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -59,6 +61,8 @@ pub struct Settings {
     pub langue: String,
     /// fond (uni par défaut), accent, animations
     pub apparence: socle::theme::Apparence,
+    /// dernier « raccourci déjà pris » annoncé fenêtre cachée : pas redit à chaque démarrage
+    pub avis: String,
     /// mise à jour : vérification automatique, dernière vérification
     pub maj: socle::ui::maj::Reglages,
 }
@@ -87,10 +91,14 @@ impl Default for Settings {
             cacher_partages: true,
             langue: String::new(),
             apparence: Default::default(),
+            avis: String::new(),
             maj: Default::default(),
         }
     }
 }
+
+/// Écart entre deux entretiens (rétention du jour, fichiers temporaires, écritures refusées).
+const ENTRETIEN: Duration = Duration::from_secs(600);
 
 /// Mises à jour : les versions publiées sur GitHub.
 pub static UPDATER: socle::update::Updater = socle::update::Updater { repo: "Desarrh/clip", current: env!("CARGO_PKG_VERSION"), asset_suffix: "windows-x64.zip", exe_name: Some("Clip.exe") };
@@ -103,6 +111,8 @@ pub enum Job {
     Thumb(u64, Vec<u8>, u32, u32),
     Shot(Option<Shot>),
     Info(String, bool),
+    /// capture enregistrée en PNG (entrée, fichier), ou la raison de l'échec
+    Fichier(u64, Result<PathBuf, String>),
     /// image d'un tableau prête à l'affichage : (tableau, image, pixels, largeur, hauteur)
     TabImage(u64, u64, Vec<u8>, u32, u32),
     /// export d'un tableau : (pixels, copier ?, nom du tableau)
@@ -142,7 +152,16 @@ pub struct Out {
 pub static NOM: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 pub fn nom_reglages() -> &'static str {
-    NOM.get_or_init(|| resoudre_nom(false))
+    let nom = *NOM.get_or_init(|| resoudre_nom(false));
+    // essais : un fichier de réglages par essai, ils tournent en même temps
+    #[cfg(test)]
+    {
+        thread_local!(static ESSAI: &'static str = Box::leak(format!("ClipTest-{:?}", std::thread::current().id()).replace(['(', ')'], "").into_boxed_str()));
+        let _ = nom;
+        ESSAI.with(|n| *n)
+    }
+    #[cfg(not(test))]
+    nom
 }
 
 /// `cli` : commandes sans fenêtre (Bilan, Lanceur) : pas d'attente, l'ancien nom tant qu'une
@@ -167,7 +186,6 @@ pub fn resoudre_nom(cli: bool) -> &'static str {
     socle::instance::renommage("Memoire", "Clip")
 }
 
-const PRIVATE: [&str; 8] = ["inprivate", "navigation privée", "private browsing", "incognito", "(private)", "fenêtre privée", "mode privé", "private window"];
 fn filters() -> [&'static str; 6] {
     [tr!("Tout"), tr!("Texte"), tr!("Liens"), tr!("Images"), tr!("Fichiers"), tr!("Épinglés")]
 }
@@ -234,10 +252,13 @@ pub struct App {
     pub s: Settings,
     saver: socle::settings::Saver,
     pub store: Option<Store>,
+    /// pourquoi l'historique n'a pas pu s'ouvrir : rien n'est gardé tant que ça dure
+    panne: Option<String>,
+    /// « Repartir de zéro » attend sa confirmation
+    zero: bool,
+    essai_base: Instant,
     dir: PathBuf,
-    index: socle::fuzzy::Index,
-    index_ids: Vec<u64>,
-    index_gen: u64,
+    index: recherche::Index,
     query: String,
     results: Vec<u64>,
     results_key: (String, usize, u64, NaiveDate, NaiveDate),
@@ -255,7 +276,6 @@ pub struct App {
     preview: Option<(u64, egui::TextureHandle)>,
     preview_wanted: u64,
     thumbs: std::collections::HashMap<u64, Option<egui::TextureHandle>>,
-    thumb_tx: std::sync::mpsc::Sender<u64>,
     /// lignes dessinées à la dernière image (tests)
     pub rows: Vec<Rect>,
     editor: Option<editeur::Editor>,
@@ -267,10 +287,22 @@ pub struct App {
     supprimees: Option<(Vec<Entry>, std::time::Instant)>,
     pub hwnd: isize,
     wake: Wake,
-    ocr_tx: std::sync::mpsc::Sender<(u64, Option<(Vec<u8>, u32, u32)>)>,
+    fonds: fond::Fonds,
+    /// la fenêtre est à l'écran ; sinon une erreur passe par une bulle de l'icône
+    pub visible: bool,
+    /// prochain entretien (rétention, fichiers temporaires, écritures refusées)
+    entretien: Instant,
+    /// jour de la dernière rétention
+    retenu: Option<NaiveDate>,
+    /// état du presse-papiers quand on y a mis des images exportées : tant qu'il n'a pas changé, elles servent
+    exports: Option<u32>,
+    #[cfg(test)]
+    pub bulles: Vec<String>,
     pub paused: bool,
     focus_search: bool,
     scroll_to_sel: bool,
+    /// Ctrl+C dans l'aperçu : on saura après l'image si un passage était choisi
+    copie_apercu: bool,
     pub out: Out,
 }
 
@@ -297,21 +329,9 @@ impl App {
             hab.set_fichier_centre(std::env::var_os("MEMOIRE_CENTRE").map_or_else(|| t.join("niveau-ecran.txt"), Into::into));
         }
         let pal = *hab.palette();
-        let mut toasts = socle::ui::Toasts::default();
-        let store = match Store::open(&dir) {
-            Ok(mut st) => {
-                st.prune(s.jours_texte, s.jours_images, s.limite_mo << 20);
-                Some(st)
-            }
-            Err(e) => {
-                toasts.error(tr!("Historique illisible : {e}", e = e));
-                None
-            }
-        };
-        let ocr_tx = spawn_worker(&dir, wake.clone(), s.ocr);
-        let dir2 = dir.clone();
+        let fonds = fond::Fonds::lancer(&dir, wake.clone());
         // fichiers temporaires des glisser-déposer de la session précédente
-        let _ = std::fs::remove_dir_all(dir.join("glisser"));
+        let _ = std::fs::remove_dir_all(dir.join("glisser")); // en clair
         let auj = chrono::Local::now().date_naive();
         let mut a = App {
             pal,
@@ -336,11 +356,12 @@ impl App {
             scene: false,
             s,
             saver: socle::settings::Saver::debounced(std::time::Duration::from_millis(300), std::time::Duration::from_secs(2)),
-            store,
+            store: None,
+            panne: None,
+            zero: false,
+            essai_base: Instant::now(),
             dir,
-            index: socle::fuzzy::Index::new(),
-            index_ids: Vec::new(),
-            index_gen: 0,
+            index: Default::default(),
             query: String::new(),
             results: Vec::new(),
             results_key: (String::new(), usize::MAX, 0, auj, auj),
@@ -349,14 +370,13 @@ impl App {
             on_top: false,
             filter: 0,
             revealed: HashSet::new(),
-            toasts,
+            toasts: Default::default(),
             ctx: ctx.clone(),
             palette: socle::ui::Palette::default(),
             help: false,
             preview: None,
             preview_wanted: 0,
             thumbs: Default::default(),
-            thumb_tx: spawn_thumbs(&dir2, wake.clone()),
             rows: Vec::new(),
             editor: None,
             rapide: None,
@@ -364,33 +384,179 @@ impl App {
             supprimees: None,
             hwnd: 0,
             wake,
-            ocr_tx,
+            fonds,
+            visible: cfg!(test) || socle::testmode::enabled(),
+            entretien: Instant::now() + ENTRETIEN,
+            retenu: None,
+            exports: None,
+            #[cfg(test)]
+            bulles: Vec::new(),
             paused: false,
             focus_search: true,
             scroll_to_sel: false,
+            copie_apercu: false,
             out: Out::default(),
         };
         a.couleurs(ctx);
         if ancien.is_some() {
             a.saver.touch(); // le fichier de réglages perd l'ancien champ `sombre`
         }
-        // images dont le texte n'a pas encore été lu (app fermée pendant l'OCR)
-        if a.s.ocr {
-            if let Some(st) = &a.store {
-                for e in st.entries.iter().filter(|e| e.kind == Kind::Image && !e.ocr_done).take(200) {
-                    let _ = a.ocr_tx.send((e.id, None));
-                }
-            }
-        }
+        a.relire_reglages();
+        a.ouvrir_base();
         a
     }
 
+    /// Ouvre l'historique : au démarrage, puis de temps en temps tant qu'il est illisible (un antivirus
+    /// ou une sauvegarde peut le tenir un moment).
+    fn ouvrir_base(&mut self) {
+        self.essai_base = Instant::now();
+        match Store::open(&self.dir) {
+            Ok(mut st) => {
+                // la détection des secrets a changé : une seule fois, revoir ce qui est déjà gardé
+                let vu = self.dir.join("secrets-2");
+                if !vu.exists() && std::fs::write(&vu, b"").is_ok() {
+                    st.reclasser(|e| match e.kind {
+                        Kind::Text => secrets::is_secret(&e.text),
+                        Kind::Image => secrets::contient_secret(&e.text),
+                        Kind::Files => false,
+                    });
+                }
+                // images dont le texte n'a pas encore été lu (appli fermée pendant la lecture)
+                if self.s.ocr {
+                    st.entries.iter().filter(|e| e.kind == Kind::Image && !e.ocr_done).take(200).for_each(|e| self.fonds.lire(e.id));
+                }
+                self.store = Some(st);
+                (self.panne, self.zero, self.retenu) = (None, false, None);
+                self.retention();
+                self.alertes();
+            }
+            Err(e) => {
+                if self.panne.replace(e.clone()).is_none() {
+                    self.toast(tr!("Historique illisible : {e}", e = e), true);
+                }
+            }
+        }
+    }
+
+    /// L'historique illisible est mis de côté, entier, et un nouveau commence.
+    fn repartir_de_zero(&mut self) {
+        match store::mettre_de_cote(&self.dir) {
+            Ok(_) => self.ouvrir_base(),
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Durées de garde et limite de place, une fois par jour, puis ménage du dossier des images.
+    fn retention(&mut self) {
+        let auj = chrono::Local::now().date_naive();
+        let Some(st) = self.store.as_mut().filter(|_| self.retenu != Some(auj)) else { return };
+        self.retenu = Some(auj);
+        st.prune(self.s.jours_texte, self.s.jours_images, self.s.limite_mo << 20);
+        let m = st.menage(self.s.jours_images);
+        std::thread::spawn(move || {
+            crate::low_thread_priority();
+            m.faire();
+        });
+    }
+
+    /// Quand revenir faire l'entretien, fenêtre cachée ou non.
+    pub fn echeance(&self) -> Instant {
+        self.entretien
+    }
+
+    pub fn entretenir(&mut self) {
+        self.entretien = Instant::now() + ENTRETIEN;
+        if self.store.is_none() {
+            self.ouvrir_base();
+        }
+        if let Some(st) = self.store.as_mut() {
+            st.reessayer();
+        }
+        self.retention();
+        self.vider_exports(Duration::from_secs(600));
+        self.alertes();
+    }
+
+    /// Images exportées en clair pour un glisser ou une copie : effacées dès qu'elles ne servent plus.
+    fn vider_exports(&mut self, age: Duration) {
+        if self.exports.is_some_and(|s| s == clip::seq()) {
+            return; // encore dans le presse-papiers
+        }
+        let vieux = |p: &std::path::Path| p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d >= age);
+        for d in std::fs::read_dir(self.dir.join("glisser")).into_iter().flatten().flatten() {
+            if age.is_zero() || vieux(&d.path()) {
+                let _ = std::fs::remove_dir_all(d.path());
+            }
+        }
+    }
+
+    /// Ce que l'historique a à dire (disque plein, journal abîmé).
+    fn alertes(&mut self) {
+        if let Some(m) = self.store.as_mut().and_then(|s| s.prendre_alerte()) {
+            self.toast(m, true);
+        }
+    }
+
+    /// Message : dans la fenêtre, ou près de l'horloge pour une erreur quand elle est cachée.
     pub fn toast(&mut self, msg: impl Into<String>, err: bool) {
+        let msg = msg.into();
+        if err && !self.visible && self.rapide.is_none() {
+            #[cfg(test)]
+            self.bulles.push(msg.clone());
+            return crate::watch::bulle(msg);
+        }
         if err { self.toasts.error(msg) } else { self.toasts.info(msg) }
     }
 
+    /// Raccourci refusé par Windows : dit une fois, pas à chaque démarrage.
+    pub fn avertir(&mut self, m: String) {
+        if self.visible || self.s.avis != m {
+            self.s.avis = m.clone();
+            self.saver.touch();
+            self.ecrire_reglages();
+            self.toast(m, true);
+        }
+    }
+
+    fn ecrire_reglages(&mut self) {
+        self.relire_reglages();
+        let _ = self.saver.flush(nom_reglages(), &self.s); // un refus est dit par `take_error`
+    }
+
+    /// Le fichier de réglages a pu être changé à la main : ce qui y a changé est pris, les choix faits
+    /// dans Clip restent. Presque gratuit quand il n'a pas bougé.
+    pub fn relire_reglages(&mut self) {
+        let mut s = self.s.clone();
+        if socle::settings::relire(nom_reglages(), &mut s) {
+            self.appliquer_reglages(s);
+        }
+    }
+
+    fn appliquer_reglages(&mut self, s: Settings) {
+        let avant = std::mem::replace(&mut self.s, s);
+        let ctx = self.ctx.clone();
+        let differe = |a: &socle::theme::Apparence, b: &socle::theme::Apparence| serde_json::to_value(a).ok() != serde_json::to_value(b).ok();
+        if differe(&avant.apparence, &self.s.apparence) {
+            self.hab.apparence = self.s.apparence.clone();
+            let m = self.hab.mode_theme_jour();
+            self.hab.set_mode_theme(&ctx, m);
+        }
+        if avant.langue != self.s.langue {
+            socle::i18n::set(&self.s.langue);
+            crate::watch::post(crate::watch::WM_LANG, 0);
+        }
+        if avant.demarrage_windows != self.s.demarrage_windows && !cfg!(test) && !socle::testmode::enabled() {
+            crate::autostart(self.s.demarrage_windows);
+        }
+        self.cacher_partages();
+        self.out.partages = true;
+        crate::watch::reconfigurer(self.config_veille());
+        self.retenu = None;
+        self.retention();
+    }
+
     pub fn save_settings(&mut self) {
-        let _ = self.saver.flush(nom_reglages(), &self.s);
+        self.ecrire_reglages();
         self.planche_flush();
         self.snip_flush();
     }
@@ -407,6 +573,11 @@ impl App {
         self.jour_vu = None;
         self.detail = false;
         self.apparence = false;
+        self.zero = false;
+        if self.store.is_none() {
+            self.ouvrir_base();
+        }
+        self.thumbs.retain(|_, t| t.is_some()); // miniatures qui avaient échoué
     }
 
     /// La fenêtre se cache en perdant le focus : seulement si l'option est choisie, et jamais au
@@ -485,14 +656,17 @@ impl App {
         if self.paused {
             return;
         }
-        let title = c.title.to_lowercase();
-        if PRIVATE.iter().any(|p| title.contains(p)) || self.s.apps_exclues.iter().any(|x| x.eq_ignore_ascii_case(&c.src)) {
+        if secrets::navigation_privee(&c.src, &c.title) || self.s.apps_exclues.iter().any(|x| x.eq_ignore_ascii_case(&c.src)) {
             return;
+        }
+        if self.store.is_none() && self.essai_base.elapsed() > Duration::from_secs(10) {
+            self.ouvrir_base();
         }
         let Some(st) = self.store.as_mut() else { return };
         let t = now();
         let mut e = Entry { t, created: t, src: c.src, ..Default::default() };
         let mut image = None;
+        let mut coupe = false;
         match c.data {
             Data::Text(mut s) => {
                 if s.len() > store::MAX_TEXT {
@@ -501,6 +675,7 @@ impl App {
                         n -= 1;
                     }
                     s.truncate(n);
+                    coupe = true;
                 }
                 e.secret = secrets::is_secret(&s);
                 e.hash = store::hash(s.as_bytes());
@@ -518,11 +693,14 @@ impl App {
                 e.w = w;
                 e.h = h;
                 e.hash = store::hash(&rgba) ^ ((w as u64) << 32 | h as u64);
-                image = Some((rgba, w, h));
+                image = Some(Arc::new((rgba, w, h)));
             }
         }
         let secret = e.secret;
         let (id, new) = st.add(e);
+        // une image déjà connue dont le fichier manque (arrêt pendant l'écriture) est réécrite
+        let a_ecrire = image.filter(|_| new || !st.a_image(id));
+        let lire = self.s.ocr && st.get(id).is_some_and(|e| !e.ocr_done);
         if new && !secret {
             store::count(&self.dir, false);
         }
@@ -533,9 +711,13 @@ impl App {
         if secret && self.s.effacer_secrets_30s {
             crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
         }
-        if let (true, Some(img)) = (new, image) {
-            let _ = self.ocr_tx.send((id, Some(img)));
+        if let Some(px) = a_ecrire {
+            self.fonds.enregistrer(id, px, lire);
         }
+        if coupe {
+            self.toast(tr!("Texte trop long : le début seulement est gardé"), true);
+        }
+        self.alertes();
     }
 
     pub fn on_job(&mut self, j: Job) {
@@ -544,10 +726,31 @@ impl App {
                 if let Some(st) = self.store.as_mut() {
                     st.update(id, false, |e| e.size = size);
                 }
+                // demandées avant que le fichier existe : à redemander
+                if self.thumbs.get(&id).is_some_and(|t| t.is_none()) {
+                    self.thumbs.remove(&id);
+                }
+                if self.preview.is_none() && self.preview_wanted == id {
+                    self.preview_wanted = 0;
+                }
+                if let Some(r) = self.rapide.as_mut() {
+                    r.miniatures.remove(&id);
+                }
             }
+            Job::Fichier(id, r) => match r {
+                Ok(p) => {
+                    if let Some(st) = self.store.as_mut() {
+                        st.update(id, false, |e| e.path = p.to_string_lossy().into_owned());
+                    }
+                    self.toast(tr!("Enregistrée : {p}", p = p.display()), false);
+                }
+                Err(e) => self.toast(tr!("Non enregistrée : {e}", e = e), true),
+            },
             Job::Ocr(id, text) => {
                 if let Some(st) = self.store.as_mut() {
+                    let secret = secrets::contient_secret(&text);
                     st.update(id, false, |e| {
+                        e.secret |= secret;
                         e.text = text;
                         e.ocr_done = true;
                     });
@@ -563,7 +766,7 @@ impl App {
                     self.preview = Some((id, self.ctx.load_texture("apercu", img, egui::TextureOptions::LINEAR)));
                 }
             }
-            Job::Shot(Some(shot)) => self.open_editor(shot),
+            Job::Shot(Some(shot)) => self.open_editor(shot, None),
             // annulée : la fenêtre est déjà cachée (un `hide` en attente refermerait la prochaine ouverture)
             Job::Shot(None) => {}
             Job::Info(m, err) => self.toast(m, err),
@@ -575,36 +778,10 @@ impl App {
 
     // ---------- index et résultats ----------
 
-    pub fn search_text(e: &Entry) -> String {
-        let cut = |s: &str| s.chars().take(2000).collect::<String>();
-        match e.kind {
-            _ if e.secret => format!("secret {}", e.src),
-            Kind::Text => format!("{} {}", cut(&e.text), e.src),
-            Kind::Image => format!("image {} {}", cut(&e.text), e.src),
-            Kind::Files => format!("fichier file {} {}", cut(&e.text), e.src),
-        }
-    }
-
-    /// Index de la recherche à jour (fenêtre principale et fenêtre rapide).
-    fn indexer(&mut self) {
-        let Some(st) = &self.store else { return };
-        if self.index_gen != st.generation {
-            self.index_gen = st.generation;
-            let mut idx = socle::fuzzy::Index::new();
-            self.index_ids.clear();
-            for (i, e) in st.entries.iter().enumerate() {
-                // les plus récentes d'abord à score égal
-                let boost = if e.pinned { 40 } else { 0 } + (20 - (i / 500).min(20) as i32);
-                idx.push(&Self::search_text(e), boost);
-                self.index_ids.push(e.id);
-            }
-            self.index = idx;
-        }
-    }
-
     fn refresh(&mut self) {
-        self.indexer();
-        let Some(st) = &self.store else { return };
+        let Some(st) = self.store.as_mut() else { return };
+        self.index.suivre(st);
+        let st = &*st;
         let auj = chrono::Local::now().date_naive();
         if self.jours_cle != (st.generation, auj) {
             self.jours = cartes::jours(&st.entries);
@@ -616,55 +793,52 @@ impl App {
             return;
         }
         let was = self.results.get(self.sel).copied();
-        let garde = |f: usize, e: &Entry| match f {
+        // portée : la recherche porte sur tout l'historique, sinon le jour affiché ;
+        // « Épinglés » montre toutes les épingles, quel que soit leur jour
+        let cherche = !self.query.trim().is_empty();
+        let portee: Vec<usize> = if cherche {
+            self.index.chercher(&st.entries, &self.query)
+        } else {
+            let (a, b) = (cartes::debut(jour), jour.succ_opt().map_or(i64::MAX, cartes::debut));
+            (0..st.entries.len()).filter(|&i| (a..b).contains(&st.entries[i].t)).collect()
+        };
+        let genres: Vec<Genre> = portee.iter().map(|&i| self.index.genre(&st.entries[i])).collect();
+        let garde = |f: usize, e: &Entry, g: Genre| match f {
             1 => e.kind == Kind::Text,
-            2 => e.kind == Kind::Text && !e.secret && is_link(&e.text),
+            2 => g == Genre::Lien,
             3 => e.kind == Kind::Image,
             4 => e.kind == Kind::Files,
             5 => e.pinned,
             _ => true,
         };
-        // portée : la recherche porte sur tout l'historique, sinon le jour affiché ;
-        // « Épinglés » montre toutes les épingles, quel que soit leur jour
-        let cherche = !self.query.trim().is_empty();
-        let portee: Vec<usize> = if cherche {
-            // positions dans `entries` (l'index suit leur ordre à cette génération)
-            self.index.search(&self.query, self.index_ids.len()).into_iter().map(|h| h.index).filter(|&i| i < st.entries.len()).collect()
-        } else {
-            let (a, b) = (cartes::debut(jour), jour.succ_opt().map_or(i64::MAX, cartes::debut));
-            (0..st.entries.len()).filter(|&i| (a..b).contains(&st.entries[i].t)).collect()
-        };
         let mut comptes = [0usize; 6];
-        for &i in &portee {
+        for (&i, &g) in portee.iter().zip(&genres) {
             for (f, c) in comptes.iter_mut().enumerate() {
-                *c += garde(f, &st.entries[i]) as usize;
+                *c += garde(f, &st.entries[i], g) as usize;
             }
         }
-        let tous_epingles = !cherche && self.filter == 5;
         if !cherche {
             comptes[5] = st.entries.iter().filter(|e| e.pinned).count();
         }
-        let choisis: Vec<usize> = if tous_epingles {
-            (0..st.entries.len()).filter(|&i| st.entries[i].pinned).collect()
+        // dans l'ordre de la recherche (le plus pertinent d'abord), sinon du plus récent au plus ancien
+        let v: Vec<(NaiveDate, usize)> = if !cherche && self.filter == 5 {
+            (0..st.entries.len()).filter(|&i| st.entries[i].pinned).map(|i| (cartes::jour(st.entries[i].t), i)).collect()
         } else {
-            portee.into_iter().filter(|&i| garde(self.filter, &st.entries[i])).take(if cherche { 500 } else { usize::MAX }).collect()
+            portee.iter().zip(&genres).filter(|&(&i, &g)| garde(self.filter, &st.entries[i], g)).map(|(&i, _)| (if cherche { cartes::jour(st.entries[i].t) } else { jour }, i)).collect()
         };
-        // regroupés par jour (récents d'abord) ; dans un jour, l'ordre de la recherche est gardé
-        let mut v: Vec<(NaiveDate, usize)> = choisis.into_iter().map(|i| (cartes::jour(st.entries[i].t), i)).collect();
-        v.sort_by(|a, b| b.0.cmp(&a.0));
         self.results = v.iter().map(|&(_, i)| st.entries[i].id).collect();
         self.infos = v
             .iter()
             .map(|&(d, i)| {
                 let e = &st.entries[i];
-                let g = cartes::genre(e);
+                let g = self.index.genre(e);
                 (g, cartes::hauteur(g, e), d, i)
             })
             .collect();
         self.sections.clear();
         for (k, &(d, _)) in v.iter().enumerate() {
             match self.sections.last_mut() {
-                Some(s) if s.0 == d => s.2 = k + 1,
+                Some(s) if cherche || s.0 == d => s.2 = k + 1,
                 _ => self.sections.push((d, k, k + 1)),
             }
         }
@@ -728,16 +902,21 @@ impl App {
         if let Some(st) = self.store.as_mut() {
             st.update(id, true, |_| {});
         }
-        if e.secret && self.s.effacer_secrets_30s {
+        if e.masquee() && self.s.effacer_secrets_30s {
             crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
         }
         Ok(true)
     }
 
+    /// Un secret encore en points parmi ces entrées.
+    fn masque(&self, ids: &[u64]) -> bool {
+        self.store.as_ref().is_some_and(|st| ids.iter().any(|i| !self.revealed.contains(i) && st.get(*i).is_some_and(|e| e.masquee())))
+    }
+
     /// Entrée ou Alt+1…9 : copier, puis coller dans la fenêtre d'avant. Un secret encore masqué est
     /// seulement copié : il faut le révéler (Ctrl+R) pour le coller d'ici.
     fn coller(&mut self, ids: &[u64]) {
-        let masque = self.store.as_ref().is_some_and(|st| ids.iter().any(|i| !self.revealed.contains(i) && st.get(*i).is_some_and(|e| e.secret)));
+        let masque = self.masque(ids);
         if !self.s.coller_direct || masque {
             self.copy_many(ids);
             if self.s.coller_direct && !self.out.hide {
@@ -763,7 +942,7 @@ impl App {
             None => Some(q),
         };
         if let (Some(v), Some(st)) = (self.file.as_mut(), self.store.as_ref()) {
-            v.retain(|i| self.revealed.contains(i) || st.get(*i).is_some_and(|e| !e.secret));
+            v.retain(|i| self.revealed.contains(i) || st.get(*i).is_some_and(|e| !e.masquee()));
         }
         crate::watch::file_ouverte(self.file.is_some());
     }
@@ -771,8 +950,7 @@ impl App {
     /// Met l'élément suivant de la file dans le presse-papiers ; la file se ferme avec le dernier.
     pub fn file_suivante(&mut self) -> Result<bool, String> {
         while let Some(id) = self.file.as_mut().and_then(|q| q.pop_front()) {
-            let secret = self.store.as_ref().and_then(|s| s.get(id)).is_some_and(|e| e.secret && !self.revealed.contains(&id));
-            let ok = if secret { Ok(false) } else { self.ecrire_entree(id, None) };
+            let ok = if self.masque(&[id]) { Ok(false) } else { self.ecrire_entree(id, None) };
             if self.file.as_ref().is_some_and(|q| q.is_empty()) {
                 self.basculer_file();
             }
@@ -788,7 +966,7 @@ impl App {
     fn epingler_ecran(&mut self, id: u64) {
         let Some(st) = self.store.as_ref() else { return };
         let Some(e) = st.get(id) else { return };
-        if e.secret && !self.revealed.contains(&id) {
+        if e.masquee() && !self.revealed.contains(&id) {
             return self.toast(tr!("Secret masqué (révéler : Ctrl+R)"), true);
         }
         match e.kind {
@@ -828,7 +1006,10 @@ impl App {
     /// Suppression définitive : délai écoulé, fenêtre cachée, autre suppression ou appli quittée.
     pub fn oublier_supprimees(&mut self) {
         if let (Some((v, _)), Some(st)) = (self.supprimees.take(), self.store.as_ref()) {
-            v.iter().for_each(|e| st.effacer_image(e));
+            for e in &v {
+                st.effacer_image(e);
+                let _ = std::fs::remove_dir_all(self.dir.join("glisser").join(e.id.to_string()));
+            }
         }
     }
 
@@ -854,7 +1035,7 @@ impl App {
         self.out.partages = true;
         self.saver.touch();
         // depuis le menu de l'icône, fenêtre cachée : aucune image ne viendrait l'enregistrer
-        let _ = self.saver.flush(nom_reglages(), &self.s);
+        self.ecrire_reglages();
     }
 
     fn copied(&mut self) {
@@ -862,6 +1043,25 @@ impl App {
             self.out.hide = true;
         } else {
             self.toast(tr!("Copié"), false);
+        }
+    }
+
+    /// Après une image : ce qu'egui a voulu copier (un passage choisi dans l'aperçu, un champ) va dans le
+    /// presse-papiers de Windows. Ctrl+C dans l'aperçu sans rien choisir copie l'entrée entière.
+    pub fn apres_image(&mut self, sortie: &egui::PlatformOutput) {
+        let attendue = std::mem::take(&mut self.copie_apercu);
+        let passage = sortie.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
+        match passage {
+            Some(t) => {
+                let secret = self.detail && self.selected().is_some_and(|e| e.secret);
+                match clip::write(self.hwnd as _, &Data::Text(t), secret) {
+                    Ok(()) if secret && self.s.effacer_secrets_30s => crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize),
+                    Ok(()) => {}
+                    Err(m) => self.toast(m, true),
+                }
+            }
+            None if attendue => self.run_command("copier"),
+            None => {}
         }
     }
 
@@ -920,6 +1120,9 @@ impl App {
         };
         let secret = self.store.as_ref().is_some_and(|st| ids.iter().any(|i| st.get(*i).is_some_and(|e| e.secret)));
         clip::write(self.hwnd as _, &data, secret)?;
+        if matches!(data, Data::Files(_)) {
+            self.exports = Some(clip::seq());
+        }
         if secret && self.s.effacer_secrets_30s {
             crate::watch::post(crate::watch::WM_CLEAR_LATER, clip::seq() as usize);
         }
@@ -927,6 +1130,9 @@ impl App {
     }
 
     fn start_drag(&mut self, ids: &[u64]) {
+        if self.masque(ids) {
+            return self.toast(tr!("Secret masqué (révéler : Ctrl+R)"), true);
+        }
         match self.gather(ids) {
             Ok((text, files)) if text.is_some() || !files.is_empty() => self.out.drag = Some((text, files)),
             Ok(_) => {}
@@ -940,7 +1146,7 @@ impl App {
         match st.load_image(id) {
             Ok((rgba, w, h)) => {
                 self.detail = false;
-                self.open_editor(Shot { rgba, w, h });
+                self.open_editor(Shot { rgba, w, h }, Some(id));
             }
             Err(m) => self.toast(m, true),
         }
@@ -964,7 +1170,7 @@ impl App {
             Command::new("copier", tr!("Copier")).group(tr!("Entrée")).keys("Ctrl+C").icon(Icon::Copy).enabled(e.is_some()),
             Command::new("epingler", tr!("Épingler")).group(tr!("Entrée")).keys("Ctrl+P").icon(Icon::Pin).enabled(e.is_some()),
             Command::new("supprimer", tr!("Supprimer")).group(tr!("Entrée")).keys("Suppr").icon(Icon::Trash).enabled(e.is_some()),
-            Command::new("reveler", tr!("Révéler")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.secret)),
+            Command::new("reveler", tr!("Révéler")).group(tr!("Entrée")).keys("Ctrl+R").icon(Icon::Eye).enabled(e.is_some_and(|e| e.masquee())),
             Command::new("ocr", tr!("Copier le texte")).group(tr!("Entrée")).keys("Ctrl+Maj+C").icon(Icon::TextFile).enabled(e.is_some_and(|e| e.kind == Kind::Image && !e.text.trim().is_empty())),
             Command::new("explorer", tr!("Ouvrir le dossier")).group(tr!("Entrée")).keys("Ctrl+E").icon(Icon::Folder).enabled(e.is_some_and(|e| Self::file_of(e).is_some())),
             Command::new("file", coche(tr!("File de collage"), self.file.is_some())).group("Clip").keys("Ctrl+Q").icon(Icon::ListView),
@@ -1058,7 +1264,8 @@ impl App {
             "ocr" => {
                 if let Some(e) = self.selected().filter(|e| e.kind == Kind::Image && !e.text.trim().is_empty()) {
                     let t = e.text.clone();
-                    match clip::write(self.hwnd as _, &Data::Text(t), false) {
+                    let secret = e.secret;
+                    match clip::write(self.hwnd as _, &Data::Text(t), secret) {
                         Ok(()) => self.copied(),
                         Err(m) => self.toast(m, true),
                     }
@@ -1113,7 +1320,8 @@ impl App {
                 self.couleurs(&ctx);
             }
             "reglages" => {
-                let _ = socle::settings::save(nom_reglages(), &self.s);
+                self.saver.touch(); // le fichier existe, complet
+                self.ecrire_reglages();
                 let p = socle::settings::path(nom_reglages());
                 let _ = crate::sans_console("explorer.exe").arg(p).spawn();
             }
@@ -1250,7 +1458,8 @@ impl App {
     pub fn maj_tick(&mut self, ctx: &egui::Context) -> bool {
         if self.maj.debut(ctx) {
             self.s.maj = self.maj.reglages.clone();
-            let _ = self.saver.flush(nom_reglages(), &self.s);
+            self.saver.touch();
+            self.ecrire_reglages();
         }
         crate::watch::version_maj(self.maj.disponible().map(|r| r.tag.clone()));
         self.maj.terminee()
@@ -1313,62 +1522,38 @@ fn human(b: u64) -> String {
     }
 }
 
+/// Dossier « Captures » du dossier Images de Windows, même déplacé ; jamais le vrai pendant un essai.
 fn captures_dir() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-    home.join("Pictures").join("Captures")
+    use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    if cfg!(test) || socle::testmode::enabled() {
+        return std::env::temp_dir().join("clip-captures");
+    }
+    // SAFETY : chaîne allouée par Windows, rendue par CoTaskMemFree
+    let images = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
+            let s = p.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.as_ptr() as _));
+            s
+        })
+    };
+    images.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Pictures")).join("Captures")
 }
 
-/// Thread de fond en priorité basse : enregistre les images (PNG chiffré) puis lit leur texte (OCR).
-/// `None` en image = relire depuis le disque (OCR resté à faire).
-fn spawn_worker(dir: &std::path::Path, wake: Wake, ocr: bool) -> std::sync::mpsc::Sender<(u64, Option<(Vec<u8>, u32, u32)>)> {
-    let (tx, rx) = std::sync::mpsc::channel::<(u64, Option<(Vec<u8>, u32, u32)>)>();
-    let dir = dir.to_path_buf();
-    std::thread::Builder::new()
-        .name("ocr".into())
-        .spawn(move || {
-            crate::low_thread_priority();
-            let Ok(rd) = store::ImageReader::new(&dir) else { return };
-            while let Ok((id, img)) = rx.recv() {
-                let img = match img {
-                    Some((rgba, w, h)) => {
-                        match rd.save(id, &rgba, w, h) {
-                            Ok(size) => {
-                                let _ = rd.thumb_from(id, &rgba, w, h);
-                                wake(Job::Saved(id, size))
-                            }
-                            Err(e) => wake(Job::Info(tr!("Image non gardée : {e}", e = e), true)),
-                        }
-                        Some((rgba, w, h))
-                    }
-                    None => rd.load(id).ok(),
-                };
-                if let (true, Some((rgba, w, h))) = (ocr, img) {
-                    let text = std::panic::catch_unwind(|| crate::ocr::recognize(&rgba, w, h)).ok().and_then(|r| r.ok()).unwrap_or_default();
-                    wake(Job::Ocr(id, text));
-                }
-            }
-        })
-        .ok();
-    tx
+/// Écrit un PNG ; un fichier commencé puis refusé (disque plein) ne reste pas.
+fn ecrire_png(p: &std::path::Path, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    image::save_buffer(p, rgba, w, h, image::ColorType::Rgba8).map_err(|e| {
+        let _ = std::fs::remove_file(p);
+        e.to_string()
+    })
 }
 
-/// Miniatures (360 px, chiffrées sur le disque) : chargées à la demande pour les lignes visibles.
-fn spawn_thumbs(dir: &std::path::Path, wake: Wake) -> std::sync::mpsc::Sender<u64> {
-    let (tx, rx) = std::sync::mpsc::channel::<u64>();
-    let dir = dir.to_path_buf();
-    std::thread::Builder::new()
-        .name("miniatures".into())
-        .spawn(move || {
-            let Ok(rd) = store::ImageReader::new(&dir) else { return };
-            while let Ok(id) = rx.recv() {
-                if let Ok((rgba, w, h)) = rd.thumb(id) {
-                    wake(Job::Thumb(id, rgba, w, h));
-                }
-            }
-        })
-        .ok();
-    tx
-}
+#[cfg(test)]
+mod mesures;
+#[cfg(test)]
+mod tests_defauts;
 
 #[cfg(test)]
 mod tests {
@@ -1794,7 +1979,7 @@ mod tests_v2 {
     }
 
     /// Vue du jour : seulement les entrées du jour, ← pour la veille, recherche dans tout
-    /// l'historique regroupée par jour, « Épinglés » sur tous les jours.
+    /// l'historique par pertinence (les épingles d'abord), « Épinglés » sur tous les jours.
     #[test]
     fn jours_et_recherche() {
         let (_ctx, mut a) = app("jours");
@@ -1815,8 +2000,12 @@ mod tests_v2 {
         assert_eq!(a.jour_vu, None, "retour à aujourd'hui");
         a.query = "facture".into();
         a.refresh();
-        assert_eq!(a.results, vec![neuf, vieux], "récent d'abord");
-        assert_eq!(a.sections.len(), 2, "un groupe par jour");
+        assert_eq!(a.results, vec![vieux, neuf], "à mot égal, l'épingle d'abord");
+        assert_eq!(a.sections.len(), 1, "une seule liste, sans titres de jours");
+        a.store.as_mut().unwrap().update(vieux, false, |e| e.pinned = false);
+        a.refresh();
+        assert_eq!(a.results, vec![neuf, vieux], "puis le plus récent");
+        a.store.as_mut().unwrap().update(vieux, false, |e| e.pinned = true);
         a.query.clear();
         a.filter = 5;
         a.refresh();

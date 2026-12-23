@@ -524,8 +524,15 @@ mod tests {
     }
 
     /// Fenêtre invisible (opacité 0) : le réglage est bien posé par Windows, puis retiré.
+    /// Seulement sur le vrai bureau : ailleurs (bureau invisible des essais), Windows refuse toujours.
     #[test]
     fn cachee_aux_partages() {
+        use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME};
+        let mut nom = [0u16; 64];
+        unsafe { GetUserObjectInformationW(GetProcessWindowStation() as _, UOI_NAME, nom.as_mut_ptr().cast(), 128, null_mut()) };
+        if !String::from_utf16_lossy(&nom).starts_with("WinSta0") {
+            return eprintln!("pas sur le vrai bureau : non vérifié");
+        }
         let class = wide("STATIC");
         unsafe {
             let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), null(), WS_POPUP, 0, 0, 40, 40, null_mut(), null_mut(), null_mut(), null());

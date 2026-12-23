@@ -38,6 +38,8 @@ pub enum Event {
     ToggleCache,
     /// « Mettre à jour » dans le menu de l'icône
     Update,
+    /// le presse-papiers est resté tenu par une autre appli : une copie manque
+    NonLue,
     /// raccourci refusé par Windows (déjà pris) : message pour l'utilisateur
     Warn(String),
 }
@@ -77,6 +79,9 @@ const WM_RAPIDE: u32 = WM_APP + 5;
 const WM_BULLE: u32 = WM_APP + 6;
 const TIMER_CLIC: usize = 8;
 const TIMER_RENDRE: usize = 9;
+const TIMER_RELIRE: usize = 10;
+/// copie dont le presse-papiers est tenu par une autre appli : d'où elle vient, essais restants
+static A_RELIRE: Mutex<Option<(clip::Origine, u32)>> = Mutex::new(None);
 static BULLE: Mutex<Option<String>> = Mutex::new(None);
 /// fenêtre rapide ouverte (0 : fermée)
 static RAPIDE: AtomicIsize = AtomicIsize::new(0);
@@ -245,9 +250,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_CLIPBOARDUPDATE => {
             let own: Vec<HWND> = OWN.lock().map(|v| v.iter().map(|&h| h as HWND).collect()).unwrap_or_default();
-            if let Some(c) = clip::read(hwnd, &own) {
-                send(Event::Copied(c));
-            }
+            unsafe { KillTimer(hwnd, TIMER_RELIRE) };
+            *A_RELIRE.lock().unwrap_or_else(|e| e.into_inner()) = clip::origine(&own).map(|o| (o, RELECTURES));
+            relire(hwnd);
+            0
+        }
+        WM_TIMER if wp == TIMER_RELIRE => {
+            unsafe { KillTimer(hwnd, TIMER_RELIRE) };
+            relire(hwnd);
             0
         }
         WM_HOTKEY => {
@@ -280,7 +290,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == TIMER_CLEAR => {
             unsafe { KillTimer(hwnd, TIMER_CLEAR) };
-            clip::clear_if(hwnd, CLEAR_SEQ.load(Ordering::Relaxed) as u32);
+            clip::clear_if(hwnd, CLEAR_SEQ.swap(0, Ordering::Relaxed) as u32);
             0
         }
         WM_RAPIDE => {
@@ -355,6 +365,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// Essais (un toutes les 250 ms) tant qu'une autre appli tient le presse-papiers.
+const RELECTURES: u32 = 20;
+
+/// Lit la copie en attente, ou réessaie plus tard si le presse-papiers est tenu par une autre appli.
+fn relire(hwnd: HWND) {
+    let Some((o, reste)) = A_RELIRE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    match clip::read(hwnd) {
+        Ok(Some(data)) => send(Event::Copied(clip::Copied { data, src: o.src, title: o.title })),
+        Ok(None) => {}
+        Err(clip::Occupe) if reste == 0 => send(Event::NonLue),
+        Err(clip::Occupe) => {
+            *A_RELIRE.lock().unwrap_or_else(|e| e.into_inner()) = Some((o, reste - 1));
+            unsafe { SetTimer(hwnd, TIMER_RELIRE, 250, None) };
+        }
+    }
+}
+
 /// Rend la frappe aux applis, mais pas tant qu'Entrée ou Échap est tenue : sa répétition arriverait
 /// dans l'appli (un message envoyé, une boîte fermée).
 fn rendre_frappe(hwnd: HWND) {
@@ -421,6 +448,7 @@ pub fn start(cfg: Config, sink: Sink) {
             AddClipboardFormatListener(hwnd);
             apply_hotkeys(hwnd, true);
             tray(hwnd, NIM_ADD);
+            PostMessageW(hwnd, WM_BULLE, 0, 0); // une erreur d'avant l'icône attend peut-être
             crate::coller::noter(GetForegroundWindow());
             SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
             let mut msg: MSG = std::mem::zeroed();
@@ -451,10 +479,19 @@ pub fn post(msg: u32, wp: usize) {
     }
 }
 
-/// À la fermeture : retirer l'icône tout de suite.
+/// Efface tout de suite un secret copié qui attendait ses 30 s (sauf si autre chose l'a remplacé).
+fn effacer_secret() {
+    let s = CLEAR_SEQ.swap(0, Ordering::Relaxed);
+    if s != 0 {
+        clip::clear_if(std::ptr::null_mut(), s as u32);
+    }
+}
+
+/// À la fermeture : un secret qui attendait ses 30 s est effacé, l'icône retirée tout de suite.
 pub fn stop() {
     let h = HWND_WATCH.load(Ordering::Relaxed);
     if h != 0 {
+        effacer_secret();
         tray(h as HWND, NIM_DELETE);
     }
 }
@@ -469,5 +506,80 @@ mod tests {
         assert_eq!(parse_hotkey("Win+F2").map(|x| x.1), Some(VK_F2 as u32));
         assert_eq!(parse_hotkey("Ctrl+"), None);
         assert_eq!(parse_hotkey("Hyper+V"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests_station {
+    use super::*;
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::StationsAndDesktops::*;
+
+    /// D3, D24, D25 dans une station de fenêtres à part : le presse-papiers de l'utilisateur n'est ni lu
+    /// ni touché. À lancer seul : `cargo test station_isolee -- --exact --ignored`.
+    #[test]
+    #[ignore]
+    fn station_isolee() {
+        unsafe {
+            let vrai = GetClipboardSequenceNumber();
+            let origine = GetProcessWindowStation();
+            let nom = || {
+                let mut nom = [0u16; 64];
+                assert!(GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME, nom.as_mut_ptr() as _, 128, std::ptr::null_mut()) != 0);
+                String::from_utf16_lossy(&nom).trim_end_matches('\0').to_string()
+            };
+            let avant = nom();
+            let st = CreateWindowStationW(std::ptr::null(), 0, 0x37F, std::ptr::null());
+            assert!(!st.is_null() && SetProcessWindowStation(st) != 0);
+            let bureau = CreateDesktopW(wide("essai").as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x1FF, std::ptr::null());
+            assert!(!bureau.is_null() && SetThreadDesktop(bureau) != 0);
+            // chaque station a son presse-papiers ; WinSta0 est celle de l'utilisateur
+            let ici = nom();
+            assert!(!ici.is_empty() && !ici.eq_ignore_ascii_case("WinSta0"), "station non isolée : arrêt");
+            let fenetre = || CreateWindowExW(0, wide("STATIC").as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let (moi, autre) = (fenetre(), fenetre());
+            assert!(!moi.is_null() && !autre.is_null());
+
+            static VUES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            *SINK.lock().unwrap() = Some(Box::new(|e| {
+                VUES.lock().unwrap().push(match e {
+                    Event::Copied(clip::Copied { data: clip::Data::Text(t), .. }) => t,
+                    Event::NonLue => "non lue".into(),
+                    _ => "?".into(),
+                })
+            }));
+            clip::poser_essai(autre, "copié ailleurs");
+            assert!(matches!(clip::lire_essai(moi), Some(clip::Data::Text(t)) if t == "copié ailleurs"), "D3 : Ctrl+V");
+
+            // D24 : le presse-papiers est tenu, puis rendu : la copie arrive quand même
+            let attente = |n| *A_RELIRE.lock().unwrap() = Some((clip::Origine { src: "x.exe".into(), title: String::new() }, n));
+            assert!(OpenClipboard(autre) != 0);
+            attente(RELECTURES);
+            relire(moi);
+            assert!(VUES.lock().unwrap().is_empty() && A_RELIRE.lock().unwrap().is_some());
+            CloseClipboard();
+            relire(moi);
+            assert_eq!(std::mem::take(&mut *VUES.lock().unwrap()), ["copié ailleurs"]);
+            assert!(OpenClipboard(autre) != 0);
+            attente(0);
+            relire(moi);
+            CloseClipboard();
+            assert_eq!(std::mem::take(&mut *VUES.lock().unwrap()), ["non lue"], "dit après cinq secondes");
+
+            // D25 : quitter avant 30 s efface le secret, mais pas ce qui l'a remplacé
+            clip::poser_essai(autre, "secret");
+            CLEAR_SEQ.store(clip::seq() as isize, Ordering::Relaxed);
+            effacer_secret();
+            assert_eq!(CountClipboardFormats(), 0);
+            clip::poser_essai(autre, "secret");
+            CLEAR_SEQ.store(clip::seq() as isize, Ordering::Relaxed);
+            clip::poser_essai(autre, "autre chose");
+            effacer_secret();
+            assert!(CountClipboardFormats() > 0);
+
+            *SINK.lock().unwrap() = None;
+            SetProcessWindowStation(origine);
+            assert!(avant == ici || GetClipboardSequenceNumber() == vrai, "le vrai presse-papiers n'a pas bougé");
+        }
     }
 }

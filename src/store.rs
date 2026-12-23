@@ -1,13 +1,14 @@
 //! Historique : un journal chiffré en ajout seul (`journal.bin`), relu en entier au démarrage.
 //! Chaque enregistrement = [u32 longueur][nonce + JSON chiffré]. Une modification ajoute une nouvelle
 //! version de l'entrée ; le journal est réécrit (compacté) quand il contient trop de versions mortes.
+//! Un passage abîmé est sauté : le journal d'origine est gardé à côté (`journal.abime-….bin`).
 //! Images : `img/<id>.bin`, PNG chiffré. Statistiques (comptes seulement, sans contenu) : `stats.json`.
 
 use crate::crypt::Crypt;
 use serde::{Deserialize, Serialize};
 use socle::tr;
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -42,6 +43,14 @@ pub struct Entry {
     pub hash: u64,
 }
 
+impl Entry {
+    /// Montrée en points tant qu'on ne la révèle pas. Une image où l'on a lu un secret reste visible :
+    /// elle est seulement hors de la recherche, de `--chercher` et de Win+V.
+    pub fn masquee(&self) -> bool {
+        self.secret && self.kind != Kind::Image
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Op {
     Put(Entry),
@@ -52,12 +61,119 @@ pub struct Store {
     dir: PathBuf,
     crypt: Crypt,
     file: std::fs::File,
+    /// taille du journal en règle : ce qui dépasse vient d'une écriture interrompue
+    fin: u64,
+    /// enregistrements que le disque a refusés, réessayés à l'écriture suivante
+    attente: Vec<u8>,
+    /// le disque refuse d'écrire (déjà dit une fois)
+    en_panne: bool,
+    /// à montrer une fois à l'utilisateur
+    alerte: Option<String>,
     /// triées du plus récent au plus ancien
     pub entries: Vec<Entry>,
+    /// entrées supprimées dont l'image n'est peut-être pas encore effacée
+    supprimes: HashSet<u64>,
     ops: usize,
     next_id: u64,
-    /// incrémenté à chaque changement (l'interface reconstruit son index)
+    /// incrémenté à chaque changement
     pub generation: u64,
+    /// entrées changées ou parties depuis `prendre_changements`
+    changees: Vec<u64>,
+    /// essais : octets acceptés avant un « disque plein »
+    #[cfg(test)]
+    pub place: Option<usize>,
+}
+
+/// Ce qu'on a pu relire d'un journal.
+struct Lecture {
+    map: BTreeMap<u64, Entry>,
+    supprimes: HashSet<u64>,
+    ops: usize,
+    /// octet qui suit le dernier enregistrement lisible
+    fin: usize,
+    /// passages illisibles au milieu, puis (ou) des octets en trop à la fin
+    trous: usize,
+    reste: bool,
+}
+
+/// Longueur de l'enregistrement qui commencerait en `i`, si elle est possible.
+fn longueur(d: &[u8], i: usize) -> Option<usize> {
+    let n = u32::from_le_bytes(d.get(i..i + 4)?.try_into().ok()?) as usize;
+    (n >= 28 && n <= d.len() - i - 4).then_some(n)
+}
+
+/// Trois enregistrements s'enchaînent à partir de `i` (ou jusqu'à la fin du fichier).
+fn enchaine(d: &[u8], mut i: usize) -> bool {
+    for _ in 0..3 {
+        if i == d.len() {
+            return true;
+        }
+        let Some(n) = longueur(d, i) else { return false };
+        i += 4 + n;
+    }
+    true
+}
+
+/// Relit le journal ; après un passage illisible, reprend à l'enregistrement lisible suivant.
+fn relire(d: &[u8], crypt: &Crypt) -> Lecture {
+    let mut l = Lecture { map: BTreeMap::new(), supprimes: HashSet::new(), ops: 0, fin: 0, trous: 0, reste: false };
+    let (mut i, mut perdu) = (0usize, false);
+    while i < d.len() {
+        // en terrain perdu, n'essayer de déchiffrer que ce qui ressemble à un vrai début
+        let n = longueur(d, i).filter(|&n| !perdu || n <= 1 << 16 || enchaine(d, i));
+        let Some(clair) = n.and_then(|n| crypt.open_box(&d[i + 4..i + 4 + n]).ok()) else {
+            perdu = true;
+            i += 1;
+            continue;
+        };
+        l.trous += std::mem::take(&mut perdu) as usize;
+        match serde_json::from_slice::<Op>(&clair) {
+            Ok(Op::Put(e)) => {
+                l.map.insert(e.id, e);
+            }
+            Ok(Op::Del(id)) => {
+                l.map.remove(&id);
+                l.supprimes.insert(id);
+            }
+            Err(_) => {} // écrit par une version plus récente
+        }
+        l.ops += 1;
+        i += 4 + n.unwrap_or(0);
+        l.fin = i;
+    }
+    l.reste = perdu;
+    l
+}
+
+/// Garde une copie du journal avant d'en retirer quoi que ce soit (les trois dernières).
+fn garder_copie(dir: &Path) -> Result<(), String> {
+    let nom = format!("journal.abime-{}.bin", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    std::fs::copy(dir.join("journal.bin"), dir.join(nom)).map_err(|e| tr!("journal : {e}", e = e))?;
+    let mut v = copies(dir);
+    v.sort();
+    while v.len() > 3 {
+        let _ = std::fs::remove_file(v.remove(0));
+    }
+    Ok(())
+}
+
+fn copies(dir: &Path) -> Vec<PathBuf> {
+    let Ok(d) = std::fs::read_dir(dir) else { return Vec::new() };
+    d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("journal.abime-"))).collect()
+}
+
+/// Met de côté un historique illisible (`ancien-…\`) pour repartir de zéro ; rien n'est effacé.
+pub fn mettre_de_cote(dir: &Path) -> Result<PathBuf, String> {
+    let vers = dir.join(format!("ancien-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::create_dir_all(&vers).map_err(|e| tr!("dossier {d} : {e}", d = vers.display(), e = e))?;
+    // la clé en dernier : tant qu'elle est là, une interruption laisse un historique lisible
+    for n in ["journal.bin", "img", "tableaux", "snippets.bin", "cle.bin"] {
+        let de = dir.join(n);
+        if de.exists() {
+            std::fs::rename(&de, vers.join(n)).map_err(|e| tr!("dossier {d} : {e}", d = de.display(), e = e))?;
+        }
+    }
+    Ok(vers)
 }
 
 pub const MAX_TEXT: usize = 1 << 20;
@@ -96,59 +212,138 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(tr!("journal : {e}", e = e)),
         };
-        let mut map: BTreeMap<u64, Entry> = BTreeMap::new();
-        let mut supprimes = std::collections::HashSet::new();
-        let (mut i, mut ops) = (0usize, 0usize);
-        while i + 4 <= data.len() {
-            let n = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
-            if i + 4 + n > data.len() {
-                break; // fin tronquée (coupure pendant une écriture) : ignorée
-            }
-            if let Ok(plain) = crypt.open_box(&data[i + 4..i + 4 + n]) {
-                match serde_json::from_slice::<Op>(&plain) {
-                    Ok(Op::Put(e)) => {
-                        map.insert(e.id, e);
-                    }
-                    Ok(Op::Del(id)) => {
-                        map.remove(&id);
-                        supprimes.insert(id);
-                    }
-                    Err(_) => {}
-                }
-            }
-            ops += 1;
-            i += 4 + n;
+        let l = relire(&data, &crypt);
+        // rien de lisible alors qu'un enregistrement entier est là : mauvaise clé, ou fichier détruit.
+        // Repartir de zéro reprendrait les mêmes numéros et écraserait les images.
+        if l.ops == 0 && longueur(&data, 0).is_some() {
+            return Err(tr!("journal illisible avec cette clé").into());
         }
-        // retirer la fin tronquée, sinon tout ce qui serait ajouté derrière deviendrait illisible
-        if write && i < data.len() {
-            std::fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(i as u64)).map_err(|e| tr!("journal : {e}", e = e))?;
-        }
-        // image d'une entrée supprimée juste avant une coupure, pendant qu'on pouvait encore annuler
-        if write {
-            for id in supprimes.iter().filter(|i| !map.contains_key(i)) {
-                let _ = std::fs::remove_file(img_path(dir, *id));
-                let _ = std::fs::remove_file(dir.join("img").join(format!("{id}.t.bin")));
-            }
-        }
-        let mut entries: Vec<Entry> = map.into_values().collect();
+        let abime = l.trous > 0 || l.reste;
+        let mut entries: Vec<Entry> = l.map.into_values().collect();
         entries.sort_by(|a, b| b.t.cmp(&a.t).then(b.id.cmp(&a.id)));
+        // image annoncée mais jamais enregistrée (arrêt brutal pendant l'écriture)
+        if write {
+            entries.retain_mut(|e| {
+                if e.kind == Kind::Image && e.size == 0 {
+                    e.size = img_path(dir, e.id).metadata().map_or(0, |m| m.len());
+                    return e.size > 0;
+                }
+                true
+            });
+        }
         let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-        let file = if write { std::fs::OpenOptions::new().create(true).append(true).open(&path) } else { std::fs::File::open(&path) }.map_err(|e| tr!("journal : {e}", e = e))?;
-        let mut s = Store { dir: dir.to_path_buf(), crypt, file, entries, ops, next_id, generation: 1 };
-        if write && s.ops > 1000 && s.ops > s.entries.len() * 2 {
+        let file = if write { std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path) } else { std::fs::File::open(&path) }.map_err(|e| tr!("journal : {e}", e = e))?;
+        let mut s = Store {
+            dir: dir.to_path_buf(),
+            crypt,
+            file,
+            fin: l.fin as u64,
+            attente: Vec::new(),
+            en_panne: false,
+            alerte: None,
+            entries,
+            supprimes: l.supprimes,
+            ops: l.ops,
+            next_id,
+            generation: 1,
+            changees: Vec::new(),
+            #[cfg(test)]
+            place: None,
+        };
+        if write && abime {
+            garder_copie(dir)?;
+            if l.trous > 0 {
+                s.alerte = Some(tr!("Historique abîmé : {n} entrées retrouvées", n = s.entries.len()));
+                s.compact()?; // sinon tout ce qui suit le trou serait perdu pour une version plus ancienne
+            } else {
+                // fin tronquée (coupure pendant une écriture) : à retirer, on écrira derrière
+                s.file.set_len(s.fin).map_err(|e| tr!("journal : {e}", e = e))?;
+            }
+        } else if write && s.ops > 1000 && s.ops > s.entries.len() * 2 {
             let _ = s.compact();
         }
         Ok(s)
     }
 
     fn write(&mut self, op: &Op) {
-        let Ok(json) = serde_json::to_vec(op) else { return };
-        let sealed = self.crypt.seal(&json);
-        let mut rec = (sealed.len() as u32).to_le_bytes().to_vec();
-        rec.extend(sealed);
-        let _ = self.file.write_all(&rec);
-        self.ops += 1;
+        self.write_all(std::slice::from_ref(op));
+    }
+
+    /// Une seule écriture sur le disque, quel que soit le nombre d'opérations.
+    fn write_all(&mut self, ops: &[Op]) {
+        for op in ops {
+            self.changees.push(match op {
+                Op::Put(e) => e.id,
+                Op::Del(id) => *id,
+            });
+            let Ok(json) = serde_json::to_vec(op) else { continue };
+            let sealed = self.crypt.seal(&json);
+            self.attente.extend((sealed.len() as u32).to_le_bytes());
+            self.attente.extend(sealed);
+            self.ops += 1;
+        }
         self.generation += 1;
+        self.reessayer();
+    }
+
+    /// Écrit ce que le disque a refusé jusqu'ici. Une écriture partielle est reprise au même endroit :
+    /// elle ne rend jamais illisible ce qui suit.
+    pub fn reessayer(&mut self) -> bool {
+        if self.attente.is_empty() {
+            return true;
+        }
+        let r = self.file.seek(SeekFrom::Start(self.fin)).and_then(|_| {
+            #[cfg(test)]
+            if let Some(p) = self.place.filter(|p| *p < self.attente.len()) {
+                self.file.write_all(&self.attente[..p])?;
+                return Err(std::io::Error::other("disque plein"));
+            }
+            self.file.write_all(&self.attente)
+        });
+        match r {
+            Ok(()) => {
+                self.fin += self.attente.len() as u64;
+                self.attente.clear();
+                self.en_panne = false;
+                true
+            }
+            Err(e) => {
+                let _ = self.file.set_len(self.fin);
+                if !std::mem::replace(&mut self.en_panne, true) {
+                    self.alerte = Some(tr!("Historique non enregistré : {e}", e = e));
+                }
+                false
+            }
+        }
+    }
+
+    /// Le disque refuse d'écrire : l'historique affiché n'est pas encore à l'abri.
+    pub fn en_panne(&self) -> bool {
+        self.en_panne
+    }
+
+    pub fn prendre_changements(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.changees)
+    }
+
+    /// Change le drapeau « secret » de plusieurs entrées d'un coup.
+    pub fn reclasser(&mut self, secret: impl Fn(&Entry) -> bool) -> usize {
+        let mut ops = Vec::new();
+        for e in self.entries.iter_mut() {
+            let s = secret(e);
+            if s != e.secret {
+                e.secret = s;
+                ops.push(Op::Put(e.clone()));
+            }
+        }
+        if !ops.is_empty() {
+            self.write_all(&ops);
+        }
+        ops.len()
+    }
+
+    pub fn prendre_alerte(&mut self) -> Option<String> {
+        self.alerte.take()
     }
 
     pub fn new_id(&mut self) -> u64 {
@@ -195,6 +390,7 @@ impl Store {
         if bump { self.entries.insert(0, e) } else { self.entries.insert(pos, e) }
     }
 
+    #[cfg(test)]
     pub fn delete(&mut self, id: u64) {
         if let Some(e) = self.retirer(id) {
             self.effacer_image(&e);
@@ -230,6 +426,11 @@ impl Store {
         load_image(&self.crypt, &self.dir, id)
     }
 
+    /// L'image est bien sur le disque.
+    pub fn a_image(&self, id: u64) -> bool {
+        self.img_path(id).exists()
+    }
+
     /// Réécrit le journal avec les seules entrées vivantes.
     pub fn compact(&mut self) -> Result<(), String> {
         let mut buf = Vec::new();
@@ -241,35 +442,86 @@ impl Store {
         }
         let path = self.dir.join("journal.bin");
         socle::paths::write_atomic(&path, &buf)?;
-        self.file = std::fs::OpenOptions::new().append(true).open(&path).map_err(|e| tr!("journal : {e}", e = e))?;
+        self.file = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|e| tr!("journal : {e}", e = e))?;
+        self.fin = buf.len() as u64;
+        self.attente.clear();
+        self.en_panne = false;
         self.ops = self.entries.len();
         Ok(())
     }
 
     /// Rétention : textes et fichiers plus vieux que `text_days`, images plus vieilles que `img_days`,
-    /// puis les plus vieilles images tant que le total dépasse `max_bytes`. Les épingles restent.
+    /// puis les plus vieilles images tant qu'elles dépassent `max_bytes` à elles toutes. Les épingles
+    /// et les textes ne paient jamais la place prise par les images.
     pub fn prune(&mut self, text_days: i64, img_days: i64, max_bytes: u64) -> usize {
         let t = now();
-        let mut gone: Vec<u64> = self
+        let mut gone: HashSet<u64> = self
             .entries
             .iter()
             .filter(|e| !e.pinned && t - e.t > 86400 * if e.kind == Kind::Image { img_days } else { text_days })
             .map(|e| e.id)
             .collect();
-        let mut total: u64 = self.entries.iter().filter(|e| !gone.contains(&e.id)).map(|e| e.size).sum();
-        for e in self.entries.iter().rev() {
+        let mut total: u64 = self.entries.iter().filter(|e| e.kind == Kind::Image && !gone.contains(&e.id)).map(|e| e.size).sum();
+        for e in self.entries.iter().rev().filter(|e| e.kind == Kind::Image && !e.pinned) {
             if total <= max_bytes {
                 break;
             }
-            if !e.pinned && !gone.contains(&e.id) {
+            if gone.insert(e.id) {
                 total = total.saturating_sub(e.size);
-                gone.push(e.id);
             }
         }
-        for id in &gone {
-            self.delete(*id);
+        if gone.is_empty() {
+            return 0;
         }
+        let ops: Vec<Op> = gone.iter().map(|i| Op::Del(*i)).collect();
+        self.write_all(&ops);
+        let (partis, restent) = std::mem::take(&mut self.entries).into_iter().partition(|e| gone.contains(&e.id));
+        self.entries = restent;
+        let partis: Vec<Entry> = partis;
+        partis.iter().for_each(|e| self.effacer_image(e));
         gone.len()
+    }
+
+    /// Ménage du dossier des images, à lancer sur un fil de fond.
+    pub fn menage(&self, img_days: i64) -> Menage {
+        Menage {
+            dir: self.dir.clone(),
+            vivantes: self.entries.iter().filter(|e| e.kind == Kind::Image).map(|e| e.id).collect(),
+            supprimes: self.supprimes.clone(),
+            limite: self.next_id,
+            jours: img_days,
+        }
+    }
+}
+
+/// Images qui n'ont plus d'entrée : celles qu'on a supprimées partent tout de suite, les autres (journal
+/// abîmé par une ancienne version, arrêt brutal) à l'âge où une image serait partie de toute façon.
+pub struct Menage {
+    dir: PathBuf,
+    vivantes: HashSet<u64>,
+    supprimes: HashSet<u64>,
+    /// numéros donnés depuis : pas à nous
+    limite: u64,
+    jours: i64,
+}
+
+impl Menage {
+    pub fn faire(&self) -> usize {
+        let age = |p: &Path| p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs() as i64 / 86400);
+        let mut n = 0;
+        for f in std::fs::read_dir(self.dir.join("img")).into_iter().flatten().flatten() {
+            let p = f.path();
+            let Some(id) = f.file_name().to_string_lossy().split('.').next().and_then(|x| x.parse::<u64>().ok()) else { continue };
+            if !self.vivantes.contains(&id) && id < self.limite && (self.supprimes.contains(&id) || age(&p) > self.jours) {
+                n += std::fs::remove_file(&p).is_ok() as usize;
+            }
+        }
+        for p in copies(&self.dir) {
+            if age(&p) > 30 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        n
     }
 }
 
@@ -477,6 +729,141 @@ pub mod tests {
         Store::open(&d).unwrap().add(txt("après"));
         let s = Store::open(&d).unwrap();
         assert_eq!(s.entries.len(), 2);
+    }
+
+    /// D6 : un bit changé ne coûte que l'entrée touchée, et l'original est gardé à côté.
+    #[test]
+    fn journal_abime_au_milieu() {
+        for (nom, decalage) in [("longueur", 1usize), ("contenu", 40)] {
+            let d = tmp(&format!("bit-{nom}"));
+            let mut debuts = Vec::new();
+            {
+                let mut s = Store::open(&d).unwrap();
+                for i in 0..500 {
+                    debuts.push(s.fin as usize);
+                    s.add(txt(&format!("note {i}")));
+                }
+            }
+            let p = d.join("journal.bin");
+            let mut b = std::fs::read(&p).unwrap();
+            b[debuts[20] + decalage] ^= 0x10;
+            std::fs::write(&p, &b).unwrap();
+            let mut s = Store::open(&d).unwrap();
+            assert_eq!(s.entries.len(), 499, "{nom}");
+            assert!(s.prendre_alerte().is_some());
+            assert_eq!(copies(&d).iter().map(|c| std::fs::read(c).unwrap()).collect::<Vec<_>>(), vec![b], "original gardé");
+            s.add(txt("après"));
+            // le journal est réparé : une version plus ancienne le lit d'un bout à l'autre
+            let b = std::fs::read(&p).unwrap();
+            let (mut i, mut n) = (0, 0);
+            while i < b.len() {
+                i += 4 + longueur(&b, i).unwrap();
+                n += 1;
+            }
+            assert_eq!((i, n), (b.len(), 500));
+            assert_eq!(Store::open(&d).unwrap().entries.len(), 500);
+        }
+    }
+
+    /// D7 : sans la clé, rien n'est touché ; la clé remise, tout revient.
+    #[test]
+    fn cle_absente_ou_autre() {
+        let d = tmp("cle");
+        {
+            let mut s = Store::open(&d).unwrap();
+            for i in 0..1500 {
+                s.add(txt(&format!("note {i}")));
+            }
+        }
+        let (j, c) = (d.join("journal.bin"), d.join("cle.bin"));
+        let avant = std::fs::read(&j).unwrap();
+        let cle = std::fs::read(&c).unwrap();
+        std::fs::remove_file(&c).unwrap();
+        assert!(Store::open(&d).is_err());
+        assert!(!c.exists(), "pas de nouvelle clé");
+        // une autre clé : rien n'est lisible, rien n'est réécrit
+        let autre = tmp("cle2").join("cle.bin");
+        Crypt::open(&autre).unwrap();
+        std::fs::copy(&autre, &c).unwrap();
+        assert!(Store::open(&d).is_err());
+        assert_eq!(std::fs::read(&j).unwrap(), avant);
+        std::fs::write(&c, cle).unwrap();
+        assert_eq!(Store::open(&d).unwrap().entries.len(), 1500);
+        // ou repartir de zéro : l'ancien est mis de côté, entier
+        std::fs::remove_file(&c).unwrap();
+        let v = mettre_de_cote(&d).unwrap();
+        assert_eq!(std::fs::read(v.join("journal.bin")).unwrap(), avant);
+        assert!(Store::open(&d).unwrap().entries.is_empty());
+    }
+
+    /// D8 : disque plein au milieu d'une écriture, puis de la place : rien ne manque.
+    #[test]
+    fn disque_plein() {
+        let d = tmp("plein");
+        let mut s = Store::open(&d).unwrap();
+        for i in 0..50 {
+            s.add(txt(&format!("avant {i}")));
+        }
+        s.place = Some(10);
+        for i in 0..150 {
+            s.add(txt(&format!("pendant {i}")));
+        }
+        assert!(s.en_panne() && s.prendre_alerte().is_some() && s.prendre_alerte().is_none(), "dit une seule fois");
+        assert_eq!(Store::open_read(&d).unwrap().entries.len(), 50, "rien d'illisible entre-temps");
+        s.place = None;
+        s.add(txt("après"));
+        assert!(!s.en_panne());
+        drop(s);
+        assert_eq!(Store::open(&d).unwrap().entries.len(), 201);
+    }
+
+    /// D4 : la limite de place ne retire que des images, les plus vieilles d'abord.
+    #[test]
+    fn quota_images_seulement() {
+        let d = tmp("quota");
+        let mut s = Store::open(&d).unwrap();
+        for i in 0..200 {
+            let mut e = txt(&format!("note {i}"));
+            e.t = now() - 86400 * 120;
+            e.size = 1 << 20;
+            s.add(e);
+        }
+        for i in 0..100i64 {
+            s.add(Entry { kind: Kind::Image, hash: 1000 + i as u64, t: now() - 86400 * 50 + i, size: 25 << 20, ..Default::default() });
+        }
+        assert_eq!(s.prune(183, 92, 2048 << 20), 19);
+        assert_eq!(s.entries.iter().filter(|e| e.kind == Kind::Text).count(), 200);
+        assert_eq!(s.entries.iter().filter(|e| e.kind == Kind::Image).map(|e| e.hash).min(), Some(1019), "les plus vieilles sont parties");
+    }
+
+    /// D31 : images sans entrée retirées, sans toucher à celles qu'un journal abîmé aurait pu oublier.
+    #[test]
+    fn images_orphelines() {
+        let d = tmp("orphelines");
+        let mut s = Store::open(&d).unwrap();
+        let rd = ImageReader::new(&d).unwrap();
+        let px = vec![9u8; 16];
+        let ids: Vec<u64> = (0..2)
+            .map(|i| {
+                let id = s.new_id();
+                let size = rd.save(id, &px, 2, 2).unwrap();
+                s.add(Entry { id, kind: Kind::Image, hash: i + 5, size, t: now(), ..Default::default() });
+                id
+            })
+            .collect();
+        s.retirer(ids[0]);
+        drop(s);
+        let mut s = Store::open(&d).unwrap();
+        for id in [900u64, 901] {
+            rd.save(id, &px, 2, 2).unwrap();
+        }
+        s.next_id = 1000;
+        let vieux = std::time::SystemTime::now() - std::time::Duration::from_secs(86400 * 200);
+        std::fs::File::options().write(true).open(img_path(&d, 900)).unwrap().set_modified(vieux).unwrap();
+        rd.save(1000, &px, 2, 2).unwrap();
+        s.menage(92).faire();
+        let reste = |i: u64| img_path(&d, i).exists();
+        assert_eq!([ids[0], ids[1], 900, 901, 1000].map(reste), [false, true, false, true, true]);
     }
 
     #[test]

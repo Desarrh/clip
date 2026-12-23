@@ -12,6 +12,7 @@ mod drag;
 mod epingle;
 mod ocr;
 mod qr;
+mod recherche;
 mod rendu;
 mod secrets;
 mod snippets;
@@ -75,6 +76,8 @@ struct Runner {
     focused: bool,
     defocus_at: Instant,
     dragging: bool,
+    /// Ctrl, Maj… enfoncés dans la fenêtre principale
+    mods: winit::keyboard::ModifiersState,
     /// collage direct en cours (Entrée tenue ne le relance pas)
     collage: bool,
     /// appuis sur « coller la suite » reçus pendant un collage
@@ -176,6 +179,32 @@ fn work_area(actif: bool) -> (i32, i32, i32, i32) {
         let r = mi.rcWork;
         (r.left, r.top, r.right - r.left, r.bottom - r.top)
     }
+}
+
+/// Ctrl+V, Maj+Inser ou la touche Coller.
+fn touche_coller(logique: &winit::keyboard::Key, physique: &winit::keyboard::PhysicalKey, m: winit::keyboard::ModifiersState) -> bool {
+    use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+    match logique {
+        Key::Named(NamedKey::Paste) => true,
+        Key::Named(NamedKey::Insert) => m.shift_key(),
+        Key::Character(c) if c.eq_ignore_ascii_case("v") => m.control_key(),
+        _ => m.control_key() && *physique == PhysicalKey::Code(KeyCode::KeyV),
+    }
+}
+
+/// egui ne connaît pas le presse-papiers de Windows : son contenu lui est donné juste avant la touche.
+fn donner_collage(egui: &mut egui_winit::State, data: Option<clip::Data>) {
+    let texte = match data {
+        Some(clip::Data::Text(t)) => t,
+        Some(clip::Data::Files(v)) => v.join("\n"),
+        Some(clip::Data::Image { rgba, w, h }) => {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            egui.egui_input_mut().events.push(egui::Event::PasteImage(std::sync::Arc::new(img)));
+            String::new()
+        }
+        None => String::new(),
+    };
+    egui.set_clipboard_text(texte); // vide : la touche ne colle rien
 }
 
 /// Surface et rendu logiciel d'une fenêtre.
@@ -302,6 +331,7 @@ impl Runner {
         let mut raw = gfx.egui.take_egui_input(&gfx.window);
         socle::testmode::prepare_input(&mut raw);
         let mut out = self.ctx.run_ui(raw, |ui| app.frame(ui));
+        app.apres_image(&out.platform_output);
         gfx.egui.handle_platform_output(&gfx.window, out.platform_output);
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         if gfx.surface.resize(w, h).is_err() {
@@ -428,9 +458,6 @@ impl Runner {
     }
 
     fn dire(&mut self, m: String) {
-        if !self.visible {
-            return watch::bulle(m);
-        }
         if let Some(a) = self.app.as_mut() {
             a.toast(m, true);
         }
@@ -468,7 +495,14 @@ impl Runner {
                 g.window.set_visible(false);
             }
         }
-        self.visible = false;
+        self.voir(false);
+    }
+
+    fn voir(&mut self, oui: bool) {
+        self.visible = oui;
+        if let Some(a) = self.app.as_mut() {
+            a.visible = oui || socle::testmode::enabled();
+        }
     }
 
     /// Place la fenêtre au centre de l'écran sous la souris ; `content` = taille voulue (éditeur).
@@ -506,9 +540,9 @@ impl Runner {
             g.window.set_visible(true);
             g.window.focus_window();
         }
-        self.visible = true;
-        self.shown_at = Instant::now();
         g.window.request_redraw();
+        self.voir(true);
+        self.shown_at = Instant::now();
     }
 
     /// Capture : on cache la fenêtre, on fige l'écran puis l'overlay de sélection tourne sur son thread.
@@ -567,7 +601,7 @@ impl ApplicationHandler<UserEvent> for Runner {
             self.ctx.set_zoom_factor(z);
         }
         if self.app.is_none() {
-            let s: app::Settings = socle::settings::load(app::nom_reglages());
+            let (s, lecture) = socle::settings::lire::<app::Settings>(app::nom_reglages());
             let px = self.proxy.clone();
             let wake: app::Wake = std::sync::Arc::new(move |j| {
                 let _ = px.send_event(UserEvent::Job(j));
@@ -585,6 +619,9 @@ impl ApplicationHandler<UserEvent> for Runner {
                     r.blit_canvas_to_buffer(&mut BufferMutRef::new(bytemuck::cast_slice_mut(px), w, h));
                 }
             });
+            if let Some(m) = lecture.message() {
+                a.toast(m, true);
+            }
             if let Some(msg) = socle::crash::pending_toast(app::nom_reglages(), "Clip") {
                 a.toast(msg, true);
             }
@@ -626,6 +663,13 @@ impl ApplicationHandler<UserEvent> for Runner {
             return;
         }
         let Some(gfx) = self.gfx.as_mut() else { return };
+        match &event {
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::KeyboardInput { event: t, .. } if t.state.is_pressed() && touche_coller(&t.logical_key, &t.physical_key, self.mods) => {
+                donner_collage(&mut gfx.egui, clip::a_coller(hwnd_of(&gfx.window) as _));
+            }
+            _ => {}
+        }
         let resp = gfx.egui.on_window_event(&gfx.window, &event);
         match event {
             WindowEvent::CloseRequested => {
@@ -643,6 +687,9 @@ impl ApplicationHandler<UserEvent> for Runner {
             }
             WindowEvent::Focused(f) => {
                 self.focused = f;
+                if let Some(a) = self.app.as_mut().filter(|_| f) {
+                    a.relire_reglages(); // « Fichier de réglages » : on revient de l'éditeur
+                }
                 if !f {
                     self.defocus_at = Instant::now();
                     let editing = self.app.as_ref().is_some_and(|a| a.editing());
@@ -782,9 +829,10 @@ impl ApplicationHandler<UserEvent> for Runner {
                 }
                 watch::Event::Warn(m) => {
                     if let Some(a) = self.app.as_mut() {
-                        a.toast(m, true);
+                        a.avertir(m);
                     }
                 }
+                watch::Event::NonLue => self.dire(tr!("Copie non gardée : presse-papiers occupé").into()),
             },
             UserEvent::Job(j) => {
                 let shot = matches!(j, app::Job::Shot(_));
@@ -798,9 +846,12 @@ impl ApplicationHandler<UserEvent> for Runner {
                 if has {
                     self.after_frame();
                     self.focus();
-                } else if self.visible {
-                    if let Some(g) = &self.gfx {
+                } else {
+                    if let (true, Some(g)) = (self.visible, &self.gfx) {
                         g.window.request_redraw();
+                    }
+                    if let Some((g, _)) = &self.rapide {
+                        g.window.request_redraw(); // une miniature vient d'arriver
                     }
                 }
             }
@@ -825,7 +876,15 @@ impl ApplicationHandler<UserEvent> for Runner {
                 self.quitter();
             }
         }
-        let t_maj = cache.then(|| self.maj_cache + MAJ_CACHE);
+        // rétention, fichiers temporaires, écritures refusées par le disque
+        let mut t_app = None;
+        if let Some(a) = self.app.as_mut().filter(|_| !socle::testmode::enabled()) {
+            if a.echeance() <= Instant::now() {
+                a.entretenir();
+            }
+            t_app = Some(a.echeance());
+        }
+        let t_maj = cache.then(|| self.maj_cache + MAJ_CACHE).into_iter().chain(t_app).min();
         let fin = |t: Option<Instant>| match (t, t_maj) {
             (Some(a), Some(b)) => ControlFlow::WaitUntil(a.min(b)),
             (Some(a), None) | (None, Some(a)) => ControlFlow::WaitUntil(a),
@@ -851,18 +910,13 @@ impl ApplicationHandler<UserEvent> for Runner {
     }
 }
 
-/// `--chercher` : même recherche floue que la fenêtre (texte et OCR), sans jamais les secrets.
+/// `--chercher` : même recherche que la fenêtre (texte et OCR), sans jamais les secrets.
 pub fn cli_search(dir: &std::path::Path, q: &str, max: usize) -> String {
     let entries: Vec<store::Entry> = store::Store::open_read(dir).map(|s| s.entries).unwrap_or_default().into_iter().filter(|e| !e.secret).collect();
     let picked: Vec<&store::Entry> = if q.trim().is_empty() {
         entries.iter().take(max).collect()
     } else {
-        let mut idx = socle::fuzzy::Index::new();
-        for (i, e) in entries.iter().enumerate() {
-            let boost = if e.pinned { 40 } else { 0 } + (20 - (i / 500).min(20) as i32);
-            idx.push(&app::App::search_text(e), boost);
-        }
-        idx.search(q, max).into_iter().filter_map(|h| entries.get(h.index)).collect()
+        recherche::Index::default().chercher(&entries, q).into_iter().take(max).map(|i| &entries[i]).collect()
     };
     let res: Vec<serde_json::Value> = picked
         .iter()
@@ -938,7 +992,8 @@ fn main() {
     }
     if args.iter().any(|a| a == "--snippets-importer") {
         let dir = data_dir();
-        let mut v = snippets::charger(&dir).unwrap_or_default();
+        // illisibles : les réécrire les perdrait
+        let Ok(mut v) = snippets::charger(&dir) else { std::process::exit(2) };
         let n = std::fs::read(snippets::reglages_lanceur()).map_or(0, |b| snippets::importer_lanceur(&mut v, &b));
         if n > 0 && snippets::enregistrer(&dir, &v).is_err() {
             std::process::exit(2);
@@ -995,13 +1050,24 @@ fn main() {
     ctx.set_request_repaint_callback(move |info| {
         let _ = p2.send_event(UserEvent::RepaintAt(Instant::now() + info.delay));
     });
-    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, collage: false, suites: 0, rapide: None, vignettes: Vec::new(), trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
+    let mut runner = Runner { ctx, gfx: None, app: None, next_repaint: None, proxy, visible: false, shown_at: Instant::now(), capturing: false, start_hidden, hidden_at: Instant::now() - std::time::Duration::from_secs(5), focused: false, defocus_at: Instant::now() - std::time::Duration::from_secs(5), dragging: false, mods: Default::default(), collage: false, suites: 0, rapide: None, vignettes: Vec::new(), trace_fait: false, cree_a: Instant::now(), essai: true, maj_cache: Instant::now() - MAJ_CACHE };
     let _ = event_loop.run_app(&mut runner);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D3 : la touche qui colle est reconnue, et le contenu de Windows arrive à egui.
+    #[test]
+    fn coller_depuis_windows() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState as M, NamedKey, PhysicalKey};
+        let (v, autre) = (PhysicalKey::Code(KeyCode::KeyV), PhysicalKey::Code(KeyCode::KeyB));
+        let c = |s: &str| Key::Character(s.into());
+        assert!(touche_coller(&c("v"), &v, M::CONTROL) && touche_coller(&c("м"), &v, M::CONTROL));
+        assert!(touche_coller(&Key::Named(NamedKey::Insert), &autre, M::SHIFT) && touche_coller(&Key::Named(NamedKey::Paste), &autre, M::empty()));
+        assert!(!touche_coller(&c("v"), &v, M::empty()) && !touche_coller(&c("b"), &autre, M::CONTROL));
+    }
 
     #[test]
     fn anglais_complet() {
@@ -1052,9 +1118,14 @@ mod tests {
             st.add(store::Entry { text: "motdepasse ghp_secretabc".into(), secret: true, hash: 1, t: store::now(), ..Default::default() });
             st.add(store::Entry { text: "facture électricité".into(), hash: 2, t: store::now(), ..Default::default() });
         }
-        let t0 = std::time::Instant::now();
-        let out = cli_search(&dir, "factur", 20);
-        let ms = t0.elapsed().as_millis();
+        // le meilleur de trois : le PC peut être occupé ailleurs
+        let mut ms = u128::MAX;
+        let mut out = String::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            out = cli_search(&dir, "factur", 20);
+            ms = ms.min(t0.elapsed().as_millis());
+        }
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["v"], 1);
         assert_eq!(v["resultats"][0]["apercu"], "facture électricité");

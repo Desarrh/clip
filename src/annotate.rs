@@ -168,33 +168,43 @@ fn surligner(img: &mut [u8], w: u32, h: u32, r: Rect) {
     }
 }
 
-/// Floute en gros pixels (illisible même agrandi).
+/// Cache une zone sous une mosaïque. Ses carrés ne disent rien de ce qu'ils couvrent : ils partent de
+/// la couleur moyenne de toute la zone et varient au hasard. Une vraie moyenne par carré se lisait encore
+/// sur un grand texte, et se retrouvait par essais sur un petit.
 fn pixelate(img: &mut [u8], w: u32, h: u32, r: Rect) {
     let (l, t, r, bt) = bornes(r, w, h);
-    let bs = 12u32;
-    let mut y = t;
-    while y < bt {
-        let mut x = l;
-        while x < r {
-            let (x2, y2) = ((x + bs).min(r), (y + bs).min(bt));
-            let mut sum = [0u32; 4];
-            let n = (x2 - x) * (y2 - y);
-            for yy in y..y2 {
-                for xx in x..x2 {
-                    let o = ((yy * w + xx) * 4) as usize;
-                    (0..4).for_each(|c| sum[c] += img[o + c] as u32);
-                }
-            }
-            let avg: Vec<u8> = sum.iter().map(|s| (s / n.max(1)) as u8).collect();
-            for yy in y..y2 {
-                for xx in x..x2 {
-                    let o = ((yy * w + xx) * 4) as usize;
-                    img[o..o + 4].copy_from_slice(&avg);
-                }
-            }
-            x = x2;
+    if r <= l || bt <= t {
+        return;
+    }
+    let n = (r - l) as u64 * (bt - t) as u64;
+    let (mut somme, mut carres) = ([0u64; 3], 0u64);
+    for y in t..bt {
+        for p in img[((y * w + l) * 4) as usize..((y * w + r) * 4) as usize].chunks_exact(4) {
+            (0..3).for_each(|c| somme[c] += p[c] as u64);
+            let gris = (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3;
+            carres += gris * gris;
         }
-        y += bs;
+    }
+    let moy = somme.map(|s| (s / n) as i32);
+    let gris = (somme.iter().sum::<u64>() / 3 / n) as f64;
+    // contraste de la zone, en trois crans : assez pour que la mosaïque s'accorde à l'image
+    let ecart = match ((carres as f64 / n as f64) - gris * gris).max(0.0).sqrt() {
+        e if e < 12.0 => 8,
+        e if e < 45.0 => 20,
+        _ => 36,
+    };
+    let cote = ((r - l).min(bt - t) / 4).clamp(6, 32);
+    for y in t..bt {
+        for x in l..r {
+            let (i, j) = ((x - l) / cote, (y - t) / cote);
+            let mut g = (i.wrapping_mul(0x9E37_79B9) ^ j.wrapping_mul(0x85EB_CA6B)).wrapping_add(0x1234_5678);
+            g = (g ^ (g >> 15)).wrapping_mul(0x2C1B_3C6D);
+            g ^= g >> 12;
+            let d = (g % (2 * ecart as u32 + 1)) as i32 - ecart;
+            let o = ((y * w + x) * 4) as usize;
+            (0..3).for_each(|c| img[o + c] = (moy[c] + d).clamp(0, 255) as u8);
+            img[o + 3] = 255;
+        }
     }
 }
 
@@ -233,6 +243,28 @@ mod tests {
         let rouges = |x0: u32, y0: u32, x1: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| px(x, y) == rouge).count();
         assert!(rouges(10, 60, 60, 90) > 20, "texte dessiné");
         assert_eq!(out.len(), base.len());
+    }
+
+    /// D13 : deux textes différents mais de même encre donnent la même mosaïque, au pixel près.
+    #[test]
+    fn flou_sans_retour() {
+        let (w, h) = (240u32, 80u32);
+        let zone = m(Tool::Blur, (10.0, 10.0), (230.0, 70.0));
+        let dessine = |barres: &[u32]| {
+            let mut v = vec![255u8; (w * h * 4) as usize];
+            for &x0 in barres {
+                for y in 20..60 {
+                    for x in x0..x0 + 6 {
+                        v[((y * w + x) * 4) as usize..][..3].copy_from_slice(&[0, 0, 0]);
+                    }
+                }
+            }
+            fond(&v, w, h, std::slice::from_ref(&zone))
+        };
+        let dedans = |v: Vec<u8>| -> Vec<u8> { (10..70).flat_map(|y| v[((y * w + 10) * 4) as usize..((y * w + 230) * 4) as usize].to_vec()).collect() };
+        let (a, b) = (dedans(dessine(&[20, 60, 100, 180])), dedans(dessine(&[30, 90, 140, 210])));
+        assert_eq!(a, b);
+        assert!(a.chunks_exact(4).any(|p| p != &a[..4]), "une mosaïque, pas un aplat");
     }
 
     #[test]

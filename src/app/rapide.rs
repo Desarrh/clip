@@ -23,7 +23,7 @@ pub struct Rapide {
     /// Alt+1…9 reçu
     pub rang: Option<usize>,
     defile: bool,
-    miniatures: std::collections::HashMap<u64, Option<egui::TextureHandle>>,
+    pub(super) miniatures: std::collections::HashMap<u64, Option<egui::TextureHandle>>,
     pub fermer: bool,
 }
 
@@ -31,6 +31,10 @@ impl App {
     /// Prépare le contexte d'une nouvelle fenêtre rapide (polices, couleurs de Clip).
     pub fn ouvrir_rapide(&mut self, ctx: &egui::Context) {
         use socle::theme;
+        // le thème a pu changer pendant que la fenêtre principale était cachée
+        let principal = self.ctx.clone();
+        self.hab.debut(&principal);
+        self.couleurs(&principal);
         theme::install_fonts_with(ctx, theme::FontOptions { bold: true, ..Default::default() });
         theme::apply(ctx, &self.opaque);
         ctx.all_styles_mut(|s| s.visuals.text_cursor.blink = false);
@@ -64,15 +68,16 @@ impl App {
         if r.cle == cle {
             return;
         }
-        self.indexer();
-        let Some(st) = self.store.as_ref() else { return };
+        let Some(st) = self.store.as_mut() else { return };
+        self.index.suivre(st);
+        let st = &*st;
         if r.cle.as_ref().is_none_or(|c| c.0 != r.query) {
             (r.sel, r.defile) = (0, true);
         }
         r.ids = if r.query.trim().is_empty() {
             st.entries.iter().take(60).map(|e| e.id).collect()
         } else {
-            self.index.search(&r.query, 60).into_iter().filter_map(|h| st.entries.get(h.index)).map(|e| e.id).collect()
+            self.index.chercher(&st.entries, &r.query).into_iter().take(60).map(|i| st.entries[i].id).collect()
         };
         r.sel = r.sel.min(r.ids.len().saturating_sub(1));
         r.cle = cle;
@@ -89,6 +94,7 @@ impl App {
         let p = self.opaque;
         let ctx = root.ctx().clone();
         let (haut, bas, entree, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+        let (page_haut, page_bas) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::PageUp), i.consume_key(Modifiers::NONE, Key::PageDown)));
         if esc {
             r.fermer = true;
         }
@@ -97,6 +103,12 @@ impl App {
         }
         if bas && r.sel + 1 < r.ids.len() {
             (r.sel, r.defile) = (r.sel + 1, true);
+        }
+        if page_haut {
+            (r.sel, r.defile) = (r.sel.saturating_sub(8), true);
+        }
+        if page_bas {
+            (r.sel, r.defile) = ((r.sel + 8).min(r.ids.len().saturating_sub(1)), true);
         }
         let mut choisi = None;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.surface)).show(root, |ui| {
@@ -144,7 +156,7 @@ impl App {
             }
         });
         if let Some(id) = choisi {
-            let masque = self.store.as_ref().and_then(|s| s.get(id)).is_some_and(|e| e.secret);
+            let masque = self.masque(&[id]);
             self.coller(&[id]);
             // un secret est seulement copié : la fenêtre reste pour le dire
             r.fermer = !masque;
@@ -183,7 +195,7 @@ impl App {
         let ligne = super::one_line(&e.text);
         let t = match g {
             Genre::Secret => "••••••••••••".to_string(),
-            Genre::Image if ligne.is_empty() => tr!("Image {w} × {h}", w = e.w, h = e.h),
+            Genre::Image if ligne.is_empty() || e.secret => tr!("Image {w} × {h}", w = e.w, h = e.h),
             Genre::Fichier => e.text.lines().map(|l| l.rsplit('\\').next().unwrap_or(l)).collect::<Vec<_>>().join(", "),
             _ => ligne,
         };

@@ -413,16 +413,13 @@ impl App {
         let t = self.tons();
         self.rows.clear();
         if self.store.is_none() {
-            return;
+            return self.illisible(ui);
         }
         if self.results.is_empty() {
-            let auj = chrono::Local::now().date_naive();
             let msg = if !self.query.trim().is_empty() {
                 tr!("Aucun")
             } else if self.store.as_ref().is_some_and(|s| s.entries.is_empty()) {
                 tr!("Vide")
-            } else if self.jour_vu.is_none() && self.filter != 5 && self.jours.first().is_none_or(|d| d.0 != auj) {
-                tr!("Rien")
             } else {
                 tr!("Rien")
             };
@@ -436,7 +433,8 @@ impl App {
         let ecart = (ECART * self.hab.densite()).round();
         let n = (((w + ecart) / (COLONNE + ecart)).floor() as usize).clamp(1, 6);
         let cw = (w - ecart * (n as f32 - 1.0)) / n as f32;
-        let groupe = !self.query.trim().is_empty() || self.filter == 5;
+        // une recherche est rangée par pertinence, les épinglés par jour
+        let groupe = self.query.trim().is_empty() && self.filter == 5;
         let auj = chrono::Local::now().date_naive();
         // placement : (rect relatif, index du résultat), et titres de section
         let mut places: Vec<Rect> = vec![Rect::NOTHING; self.results.len()];
@@ -552,6 +550,47 @@ impl App {
         }
     }
 
+    /// L'historique n'a pas pu s'ouvrir : pourquoi, et de quoi en sortir. Rien n'est effacé.
+    fn illisible(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let c = ui.max_rect().center_top() + vec2(0.0, 60.0);
+        let titre = texte(ui, c, Align2::CENTER_CENTER, tr!("Historique illisible"), fb(16.0), p.text);
+        let mut job = egui::text::LayoutJob::simple(self.panne.clone().unwrap_or_default(), f(13.0), p.muted, (ui.max_rect().width() - 20.0).min(520.0));
+        job.halign = egui::Align::Center;
+        let g = ui.painter().layout_job(job);
+        let haut = c.y + 20.0;
+        ui.painter().galley(pos2(c.x, haut), g.clone(), p.muted);
+        let mut zone = titre.union(Rect::from_center_size(pos2(c.x, haut + g.size().y / 2.0), g.size()));
+        let y = haut + g.size().y + 30.0;
+        let labels = [tr!("Réessayer"), if self.zero { tr!("Confirmer") } else { tr!("Repartir de zéro") }];
+        let gs = labels.map(|l| ui.painter().layout_no_wrap(l.into(), fb(13.0), p.text));
+        let mut x = c.x - (gs[0].size().x + gs[1].size().x + 72.0) / 2.0;
+        for (i, g) in gs.into_iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, y - 17.0), vec2(g.size().x + 32.0, 34.0));
+            let mut resp = ui.interact(r, Id::unique(("illisible", i)), Sense::click());
+            if i == 1 {
+                resp = resp.on_hover_text(tr!("L'ancien est gardé à côté"));
+            }
+            let (fond, trait_) = if i == 0 { (p.accent, p.on_accent) } else { (Color32::TRANSPARENT, p.text) };
+            ui.painter().rect(r, cr(17.0), fond, Stroke::new(1.0, if i == 0 { p.accent } else { p.border }), StrokeKind::Inside);
+            let voile = if p.dark { Color32::WHITE.gamma_multiply(0.08) } else { Color32::BLACK.gamma_multiply(0.06) };
+            anim::fond(ui, r, &resp, false, voile, voile, cr(17.0));
+            ui.painter().galley(pos2(r.left() + 16.0, y - g.size().y / 2.0), g, trait_);
+            zone = zone.union(r);
+            x = r.right() + 8.0;
+            if resp.clicked() {
+                match i {
+                    0 => self.ouvrir_base(),
+                    _ if self.zero => self.repartir_de_zero(),
+                    _ => self.zero = true,
+                }
+            }
+        }
+        if self.hab.avec_image() {
+            self.hab.marquer(ui.ctx(), zone.expand2(vec2(18.0, 12.0)), 12.0);
+        }
+    }
+
     /// Bouton œil d'une carte (aperçu en grand), dans l'en-tête, à gauche du numéro Alt+n.
     pub(super) fn rect_oeil(&self, r: Rect, i: usize) -> Rect {
         let (k, dd) = (self.hab.apparence.taille_texte, self.hab.densite() - 1.0);
@@ -609,6 +648,8 @@ impl App {
             String::new()
         } else if d == auj {
             socle::ui::ago((now() - e.t) as f32)
+        } else if !self.query.trim().is_empty() {
+            cartes::date_carte(d, auj)
         } else {
             chrono::DateTime::from_timestamp(e.t, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
         };
@@ -659,7 +700,7 @@ impl App {
                     t.clone()
                 } else {
                     self.thumbs.insert(e.id, None);
-                    let _ = self.thumb_tx.send(e.id);
+                    self.fonds.vignette(e.id);
                     None
                 };
                 match thumb {
@@ -725,8 +766,9 @@ impl App {
         let (lx, rx) = (s.left() + self.marge(), s.right() - self.marge());
         let image = self.hab.avec_image();
         // actif : un point vert (détail en infobulle) ; en pause : écrit, en rouge
-        let er = if self.paused {
-            texte(ui, pos2(rx, y), Align2::RIGHT_CENTER, tr!("● pause"), f(12.0), p.del)
+        let en_panne = self.store.as_ref().is_none_or(|s| s.en_panne());
+        let er = if self.paused || en_panne {
+            texte(ui, pos2(rx, y), Align2::RIGHT_CENTER, if en_panne { tr!("● non enregistré") } else { tr!("● pause") }, f(12.0), p.del)
         } else {
             let r = Rect::from_center_size(pos2(rx - 6.0, y), vec2(12.0, 12.0));
             ui.interact(r, Id::unique("etat"), Sense::hover()).on_hover_text(tr!("Actif"));
@@ -872,6 +914,7 @@ impl App {
         if vide && !self.detail && ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
             self.run_command("copier");
         }
+        self.copie_apercu = self.detail && ctx.input(|i| i.events.contains(&egui::Event::Copy));
         if esc {
             if self.detail {
                 self.detail = false;
@@ -999,7 +1042,7 @@ impl App {
         let revele = self.revealed.contains(&e.id);
         ui.scope_builder(egui::UiBuilder::new().max_rect(corps).layout(egui::Layout::top_down(egui::Align::Min)), |ui| match e.kind {
             Kind::Image => self.corps_image(ui, e, corps),
-            _ if e.secret && !revele => {
+            _ if e.masquee() && !revele => {
                 ui.add_space(20.0);
                 ui.label(egui::RichText::new("••••••••••••••••").size(16.0).color(p.muted));
             }
@@ -1052,7 +1095,7 @@ impl App {
             if bouton(ui, &p, Icon::Mini, tr!("Épingler à l'écran (Ctrl+Maj+P)"), false, false).clicked() {
                 cmd = Some("epingler_ecran");
             }
-            if e.secret && bouton(ui, &p, Icon::Eye, if self.revealed.contains(&e.id) { tr!("Masquer") } else { tr!("Révéler") }, false, false).clicked() {
+            if e.masquee() && bouton(ui, &p, Icon::Eye, if self.revealed.contains(&e.id) { tr!("Masquer") } else { tr!("Révéler") }, false, false).clicked() {
                 cmd = Some("reveler");
             }
             if e.kind == Kind::Image && !e.text.trim().is_empty() && bouton(ui, &p, Icon::TextFile, tr!("Copier le texte (Ctrl+Maj+C)"), false, false).clicked() {

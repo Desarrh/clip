@@ -12,11 +12,16 @@ pub struct Crypt(ChaCha20Poly1305);
 const NONCE: usize = 12;
 
 impl Crypt {
-    /// Lit (ou crée) la clé dans `path`, protégée par DPAPI.
+    /// Lit la clé dans `path`, protégée par DPAPI. Créée seulement s'il n'y a encore rien à lire avec
+    /// elle : une clé neuve à côté d'un historique existant le rendrait illisible pour toujours.
     pub fn open(path: &Path) -> Result<Self, String> {
         let key = match std::fs::read(path) {
             Ok(b) => dpapi(&b, false)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let d = path.parent().unwrap_or(Path::new(""));
+                if ["journal.bin", "snippets.bin", "tableaux/index.bin"].iter().any(|n| d.join(n).metadata().is_ok_and(|m| m.len() > 0)) {
+                    return Err(tr!("clé absente").into());
+                }
                 let k = ChaCha20Poly1305::generate_key(&mut OsRng).to_vec();
                 socle::paths::write_atomic(path, &dpapi(&k, true)?).map_err(|e| tr!("clé non enregistrée : {e}", e = e))?;
                 k

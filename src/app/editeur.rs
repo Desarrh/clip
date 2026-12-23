@@ -3,13 +3,23 @@
 use super::{App, Job, captures_dir, now};
 use crate::annotate::{self, Mark, Tool};
 use crate::capture::Shot;
-use crate::clip::{self, Data};
+use crate::clip;
 use crate::store::{self, Entry, Kind};
 use egui::{Color32, Key, Modifiers, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use socle::icons::{self, Icon, Look};
 use socle::theme::taille;
 use socle::tr;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Ce qu'on fait d'une capture en quittant l'éditeur.
+#[derive(Clone, Copy, PartialEq)]
+enum Fin {
+    Copier,
+    Enregistrer,
+    /// ni copiée ni écrite : seulement retrouvée dans l'historique
+    Garder,
+}
 
 struct Saisie {
     /// marque modifiée, ou nouvelle (`None`)
@@ -20,6 +30,8 @@ struct Saisie {
 }
 
 pub struct Editor {
+    /// image de l'historique qu'on annote (sinon : une capture neuve)
+    origine: Option<u64>,
     base: Vec<u8>,
     w: u32,
     h: u32,
@@ -132,19 +144,19 @@ impl App {
         ed.sel = Some(3);
     }
 
-    pub(super) fn open_editor(&mut self, shot: Shot) {
+    pub(super) fn open_editor(&mut self, shot: Shot, origine: Option<u64>) {
         let img = egui::ColorImage::from_rgba_unmultiplied([shot.w as usize, shot.h as usize], &shot.rgba);
         let tex = self.ctx.load_texture("capture", img, egui::TextureOptions::LINEAR);
         // fenêtre à la taille de l'image (bornée par la boucle principale à l'écran)
         self.out.resize = Some(vec2(shot.w as f32, shot.h as f32));
-        self.editor = Some(Editor { base: shot.rgba, w: shot.w, h: shot.h, marks: Vec::new(), tool: Tool::Arrow, sel: None, drag: None, deplace: None, saisie: None, annuler: Vec::new(), refaire: Vec::new(), poses: Vec::new(), tex });
+        self.editor = Some(Editor { origine, base: shot.rgba, w: shot.w, h: shot.h, marks: Vec::new(), tool: Tool::Arrow, sel: None, drag: None, deplace: None, saisie: None, annuler: Vec::new(), refaire: Vec::new(), poses: Vec::new(), tex });
     }
 
     pub(super) fn draw_editor(&mut self, root: &mut egui::Ui) {
         let ctx = &root.ctx().clone();
         let pal = self.pal;
         let Some(ed) = self.editor.as_mut() else { return };
-        let (mut copy, mut save, mut close, mut undo, mut redo, mut suppr, mut epingle) = Default::default();
+        let (mut copy, mut save, mut close, mut jeter, mut undo, mut redo, mut suppr, mut epingle) = Default::default();
         if ed.saisie.is_none() {
             ctx.input_mut(|i| {
                 // egui-winit transforme Ctrl+C en Event::Copy : la touche C n'arrive jamais
@@ -154,6 +166,7 @@ impl App {
                 undo = i.consume_key(Modifiers::COMMAND, Key::Z);
                 suppr = i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace);
                 epingle = i.consume_key(Modifiers::NONE, Key::P);
+                jeter = i.consume_key(Modifiers::SHIFT, Key::Escape);
                 let esc = i.consume_key(Modifiers::NONE, Key::Escape);
                 close = esc && ed.sel.is_none();
                 if esc {
@@ -190,7 +203,7 @@ impl App {
                 ui.add_space(8.0);
                 copy |= icons::button(ui, Icon::Copy, 32.0, Look::tool(&pal), tr!("Copier (Entrée)")).clicked();
                 save |= icons::button(ui, Icon::Save, 32.0, Look::tool(&pal), tr!("Enregistrer (Ctrl+S)")).clicked();
-                close |= icons::button(ui, Icon::Close, 32.0, Look::tool(&pal), tr!("Jeter (Échap)")).clicked();
+                close |= icons::button(ui, Icon::Close, 32.0, Look::tool(&pal), tr!("Fermer (Échap), jeter (Maj+Échap)")).clicked();
                 ui.label(egui::RichText::new(format!("{} × {}", ed.w, ed.h)).size(taille::META).color(pal.muted));
             });
             ui.add_space(6.0);
@@ -321,7 +334,7 @@ impl App {
             ed.tex = ctx.load_texture("capture", egui::ColorImage::from_rgba_unmultiplied([ed.w as usize, ed.h as usize], &img), egui::TextureOptions::LINEAR);
             ed.poses = poses;
         }
-        if copy || save || epingle {
+        if copy || save || epingle || close {
             ed.valider_texte(ctx);
         }
         if qr {
@@ -331,48 +344,55 @@ impl App {
             // l'image va aussi dans l'historique, comme une copie
             let img = annotate::render(&ed.base, ed.w, ed.h, &ed.marks);
             self.out.epingler.extend(image::RgbaImage::from_raw(ed.w, ed.h, img));
-            self.finish_capture(false);
-        } else if close {
+            self.finish_capture(Fin::Copier);
+        } else if jeter {
             self.editor = None;
             self.out.hide = true;
-        } else if copy || save {
-            self.finish_capture(save);
+        } else if close || copy || save {
+            self.finish_capture(if save { Fin::Enregistrer } else if copy { Fin::Copier } else { Fin::Garder });
         }
     }
 
-    /// Copie l'image annotée, la garde dans l'historique (OCR en fond) et l'enregistre si demandé.
-    fn finish_capture(&mut self, save: bool) {
+    /// Garde l'image annotée dans l'historique (son texte est lu en fond), la copie et l'écrit en PNG
+    /// si c'est demandé. Une image de l'historique qu'on n'a pas annotée n'y entre pas deux fois.
+    fn finish_capture(&mut self, fin: Fin) {
         let Some(ed) = self.editor.take() else { return };
-        let img = annotate::render(&ed.base, ed.w, ed.h, &ed.marks);
-        let data = Data::Image { rgba: img, w: ed.w, h: ed.h };
-        if let Err(m) = clip::write(self.hwnd as _, &data, false) {
-            self.toast(m, true);
+        self.out.hide = true;
+        let connue = ed.origine.filter(|_| ed.marks.is_empty());
+        if connue.is_some() && fin == Fin::Garder {
+            return;
         }
-        let Data::Image { rgba, w, h } = data else { return };
-        let mut saved = String::new();
-        if save {
-            let dir = self.s.dossier_captures.clone().map(PathBuf::from).unwrap_or_else(captures_dir);
-            let name = format!("{} {}.png", tr!("Capture"), chrono::Local::now().format("%Y-%m-%d %H.%M.%S"));
-            let p = dir.join(name);
-            saved = p.to_string_lossy().into_owned();
-            let (rgba2, wake) = (rgba.clone(), self.wake.clone());
-            std::thread::spawn(move || {
-                let _ = std::fs::create_dir_all(&dir);
-                match image::save_buffer(&p, &rgba2, w, h, image::ColorType::Rgba8) {
-                    Ok(()) => wake(Job::Info(tr!("Enregistrée : {p}", p = p.display()), false)),
-                    Err(e) => wake(Job::Info(tr!("Non enregistrée : {e}", e = e), true)),
-                }
-            });
-        }
-        if let Some(st) = self.store.as_mut() {
-            let t = now();
-            let e = Entry { kind: Kind::Image, t, created: t, src: "Capture".into(), w, h, path: saved, hash: store::hash(&rgba) ^ 1, ..Default::default() };
-            let (id, new) = st.add(e);
-            if new {
-                store::count(&self.dir, true);
-                let _ = self.ocr_tx.send((id, Some((rgba, w, h))));
+        let px = Arc::new((annotate::render(&ed.base, ed.w, ed.h, &ed.marks), ed.w, ed.h));
+        if fin != Fin::Garder {
+            let secret = connue.and_then(|i| self.store.as_ref()?.get(i)).is_some_and(|e| e.secret);
+            if let Err(m) = clip::write_image(self.hwnd as _, &px.0, px.1, px.2, secret) {
+                self.toast(m, true);
             }
         }
-        self.out.hide = true;
+        let mut id = connue.unwrap_or(0);
+        if let (None, Some(st)) = (connue, self.store.as_mut()) {
+            let t = now();
+            let e = Entry { kind: Kind::Image, t, created: t, src: "Capture".into(), w: ed.w, h: ed.h, hash: store::hash(&px.0) ^ 1, ..Default::default() };
+            let (i, new) = st.add(e);
+            id = i;
+            if new {
+                store::count(&self.dir, true);
+            }
+            if new || !st.a_image(i) {
+                self.fonds.enregistrer(i, px.clone(), self.s.ocr);
+            }
+        }
+        if fin == Fin::Enregistrer {
+            let p = self.nom_capture();
+            let wake = self.wake.clone();
+            std::thread::spawn(move || wake(Job::Fichier(id, super::ecrire_png(&p, &px.0, px.1, px.2).map(|_| p))));
+        }
+        self.alertes();
+    }
+
+    /// Fichier d'une capture enregistrée maintenant.
+    pub(super) fn nom_capture(&self) -> PathBuf {
+        let dir = self.s.dossier_captures.clone().map(PathBuf::from).unwrap_or_else(captures_dir);
+        dir.join(format!("{} {}.png", tr!("Capture"), chrono::Local::now().format("%Y-%m-%d %H.%M.%S")))
     }
 }

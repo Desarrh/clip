@@ -269,7 +269,9 @@ pub fn peindre(p: &egui::Painter, cam: &Camera, t: &Tableau, vis: Rect, texture:
 pub fn exporter(t: &Tableau, images: &HashMap<u64, (Vec<u8>, u32, u32)>, fond: Color32) -> Option<(Vec<u8>, u32, u32)> {
     use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
     let boite = t.englobant()?.expand(40.0);
-    let k = (6000.0 / boite.width().max(boite.height())).min((24e6 / (boite.width() * boite.height()).max(1.0)).sqrt()).min(1.0);
+    // à l'échelle de l'image la plus fine : une capture posée en petit reste lisible
+    let fin = t.items.iter().filter_map(|i| if let Contenu::Image { w, .. } = i.c { Some(w as f32 / i.w.max(1.0)) } else { None }).fold(1.0, f32::max);
+    let k = (6000.0 / boite.width().max(boite.height())).min((24e6 / (boite.width() * boite.height()).max(1.0)).sqrt()).min(fin);
     let (w, h) = (((boite.width() * k).ceil() as usize).max(1), ((boite.height() * k).ceil() as usize).max(1));
     let ctx = egui::Context::default();
     socle::theme::install_fonts(&ctx);
@@ -281,16 +283,21 @@ pub fn exporter(t: &Tableau, images: &HashMap<u64, (Vec<u8>, u32, u32)>, fond: C
     let ecran = Rect::from_min_size(pos2(0.0, 0.0), vec2(w as f32, h as f32));
     let mut rendu = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
     let mut px = vec![[0u8; 4]; w * h];
-    // les premières images chargent les polices et les textures : toutes passent au moteur, la dernière compte
-    for _ in 0..3 {
+    // les premières images chargent les polices et les textures ; seule la dernière est dessinée
+    for tour in 0..3 {
         let raw = egui::RawInput { screen_rect: Some(ecran), ..Default::default() };
-        let sortie = ctx.run_ui(raw, |ui| {
+        let mut sortie = ctx.run_ui(raw, |ui| {
             let p = ui.painter().clone();
             peindre(&p, &cam, t, ecran, &|id| tex.get(&id).map(|h| h.id()), fond, fond_sombre(fond), None);
         });
         let prims = ctx.tessellate(sortie.shapes, 1.0);
-        px.fill([fond.r(), fond.g(), fond.b(), 255]);
-        rendu.render(&mut BufferMutRef::new(&mut px, w, h), &prims, &sortie.textures_delta, 1.0);
+        if tour < 2 {
+            rendu.render(&mut BufferMutRef::new(&mut [[0u8; 4]], 1, 1), &[], &sortie.textures_delta, 1.0);
+        } else {
+            px.fill([fond.r(), fond.g(), fond.b(), 255]);
+            rendu.render(&mut BufferMutRef::new(&mut px, w, h), &prims, &sortie.textures_delta, 1.0);
+        }
+        sortie.textures_delta.clear(); // données au moteur
     }
     Some((bytemuck::cast_slice(&px).to_vec(), w as u32, h as u32))
 }
@@ -308,6 +315,7 @@ impl Magasin {
     pub fn ouvrir(data: &Path) -> Result<Self, String> {
         let dir = data.join("tableaux");
         std::fs::create_dir_all(dir.join("img")).map_err(|e| tr!("dossier {d} : {e}", d = dir.display(), e = e))?;
+        let _ = std::fs::remove_file(dir.join("0.bin")); // reste d'un tableau supprimé (jusqu'à la 0.14)
         Ok(Magasin { dir, crypt: Arc::new(Crypt::open(&data.join("cle.bin"))?) })
     }
 
@@ -326,9 +334,26 @@ impl Magasin {
         socle::paths::write_atomic(&self.dir.join(fichier), &self.crypt.seal(&json))
     }
 
+    /// Tableaux, du plus récent au plus ancien. Un tableau présent sur le disque mais absent de la liste
+    /// (liste abîmée ou perdue) y revient avec son nom.
     pub fn fiches(&self) -> Vec<Fiche> {
-        let mut v: Vec<Fiche> = self.lire("index.bin").ok().flatten().unwrap_or_default();
+        let lu: Option<Vec<Fiche>> = self.lire("index.bin").ok().flatten();
+        let abime = lu.is_none();
+        let mut v = lu.unwrap_or_default();
+        for f in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let nom = f.file_name();
+            let Some(id) = nom.to_string_lossy().strip_suffix(".bin").and_then(|n| n.parse::<u64>().ok()) else { continue };
+            if id == 0 || v.iter().any(|f| f.id == id) {
+                continue;
+            }
+            let Ok(t) = self.charger(id) else { continue };
+            let quand = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+            v.push(Fiche { id, nom: t.nom, t: quand });
+        }
         v.sort_by_key(|f| std::cmp::Reverse(f.t));
+        if abime && !v.is_empty() {
+            let _ = self.ecrire_fiches(&v);
+        }
         v
     }
 
@@ -340,6 +365,7 @@ impl Magasin {
         let f = Fiche { id: nouvel_id(), nom: nom.clone(), t: crate::store::now() };
         self.ecrire(&format!("{}.bin", f.id), &Tableau::nouveau(nom))?;
         let mut v = self.fiches();
+        v.retain(|x| x.id != f.id); // déjà vue sur le disque
         v.push(f.clone());
         self.ecrire_fiches(&v)?;
         Ok(f)
@@ -380,6 +406,9 @@ impl Magasin {
 
     /// Copie chiffrée d'une image (PNG) dans le tableau.
     pub fn sauver_image(&self, tableau: u64, img: u64, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
+        if !self.dir.join(format!("{tableau}.bin")).exists() {
+            return Ok(()); // tableau supprimé entre-temps
+        }
         use image::ImageEncoder;
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new_with_quality(&mut png, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Adaptive)

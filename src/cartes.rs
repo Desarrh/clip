@@ -191,6 +191,15 @@ pub fn majuscule(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
+/// Jour d'une carte quand la liste en mêle plusieurs : « Hier », « mar. 9 », « 09/12 », « 09/12/2025 ».
+pub fn date_carte(d: NaiveDate, auj: NaiveDate) -> String {
+    match (auj - d).num_days() {
+        0..=6 => jour_pastille(d, auj),
+        _ if d.year() == auj.year() => d.format(tr!("%d/%m")).to_string(),
+        _ => d.format(tr!("%d/%m/%Y")).to_string(),
+    }
+}
+
 /// Domaine d'un lien (sans « www. »).
 pub fn domaine(url: &str) -> &str {
     let u = url.trim();
@@ -200,17 +209,61 @@ pub fn domaine(url: &str) -> &str {
     u.strip_prefix("www.").unwrap_or(u)
 }
 
-/// Les premières lignes d'un JSON pour la carte (indenté s'il tient sur une ligne).
+/// Les premières lignes d'un JSON pour la carte, une valeur par ligne. Remis en forme sans le relire en
+/// entier : les clés restent dans leur ordre, et on s'arrête dès que la carte est pleine.
 pub fn json_lignes(t: &str, n: usize) -> Vec<String> {
     let t = t.trim();
-    let joli;
-    let src = if t.contains('\n') || t.len() > 16 * 1024 {
-        t
-    } else {
-        joli = serde_json::from_str::<serde_json::Value>(t).ok().and_then(|v| serde_json::to_string_pretty(&v).ok()).unwrap_or_else(|| t.to_string());
-        &joli
-    };
-    src.lines().take(n).map(|l| l.chars().take(120).collect()).collect()
+    if t.contains('\n') {
+        return t.lines().take(n).map(|l| l.chars().take(120).collect()).collect();
+    }
+    fn pousser(v: &mut [String], x: char) {
+        if let Some(l) = v.last_mut().filter(|l| l.len() < 480) {
+            l.push(x);
+        }
+    }
+    let mut v = vec![String::new()];
+    let (mut dans, mut echappe, mut niveau) = (false, false, 0usize);
+    let mut suite = t.chars().peekable();
+    while let Some(x) = suite.next() {
+        if dans {
+            pousser(&mut v, x);
+            dans = echappe || x != '"';
+            echappe = !echappe && x == '\\';
+            continue;
+        }
+        if x.is_whitespace() {
+            continue;
+        }
+        if matches!(x, '}' | ']') {
+            niveau = niveau.saturating_sub(1);
+            v.push("  ".repeat(niveau));
+        }
+        pousser(&mut v, x);
+        let mut a_la_ligne = x == ',';
+        match x {
+            '"' => dans = true,
+            ':' => pousser(&mut v, ' '),
+            '{' | '[' => {
+                while suite.next_if(|c| c.is_whitespace()).is_some() {}
+                match suite.next_if(|c| matches!(c, '}' | ']')) {
+                    Some(ferme) => pousser(&mut v, ferme), // vide : reste sur la ligne
+                    None => {
+                        niveau += 1;
+                        a_la_ligne = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if a_la_ligne {
+            v.push("  ".repeat(niveau));
+        }
+        if v.len() > n {
+            v.truncate(n);
+            break;
+        }
+    }
+    v.into_iter().map(|l| l.chars().take(120).collect()).collect()
 }
 
 #[cfg(test)]
@@ -260,5 +313,8 @@ mod tests {
         assert_eq!(domaine("https://www.exemple.fr/a?b"), "exemple.fr");
         assert_eq!(domaine("mailto:moi@exemple.fr"), "moi@exemple.fr");
         assert_eq!(json_lignes("{\"a\":1,\"b\":2}", 4), vec!["{", "  \"a\": 1,", "  \"b\": 2", "}"]);
+        // D29 : les clés restent dans leur ordre ; accolades et guillemets dans un texte, listes vides
+        assert_eq!(json_lignes("{\"nom\":\"a{\\\"b\", \"id\" : [ ],\"actif\":[1,{}]}", 9), vec!["{", "  \"nom\": \"a{\\\"b\",", "  \"id\": [],", "  \"actif\": [", "    1,", "    {}", "  ]", "}"]);
+        assert_eq!(json_lignes("[1,2,3,4,5]", 3), vec!["[", "  1,", "  2,"]);
     }
 }

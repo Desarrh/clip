@@ -236,7 +236,7 @@ pub fn deplier(t: &str, cx: &Contexte) -> String {
 
 /// Texte copié en ce moment (sans rien enregistrer), pour `{presse-papiers}`.
 pub fn presse_papiers() -> Option<String> {
-    match crate::clip::read(std::ptr::null_mut(), &[])?.data {
+    match crate::clip::a_coller(std::ptr::null_mut())? {
         crate::clip::Data::Text(t) => Some(t),
         _ => None,
     }

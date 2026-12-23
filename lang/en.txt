@@ -211,7 +211,7 @@ Guillemet manquant = Missing quote
 Non enregistrée : {e} = Not saved: {e}
 Capture ratée : {e} = Screenshot failed: {e}
 Enregistrer (Ctrl+S) = Save (Ctrl+S)
-Jeter (Échap) = Discard (Esc)
+Fermer (Échap), jeter (Maj+Échap) = Close (Esc), discard (Shift+Esc)
 Clé refusée (autre compte ?) = Key refused (other account?)
 Presse-papiers occupé = Clipboard busy
 Copie refusée = Copy refused
@@ -275,3 +275,18 @@ Variables : {a} = Variables: {a}
 Décalage et format : {a} = Offset and format: {a}
 Demandé au collage : {a} = Asked when pasting: {a}
 Accolades : {a} = Braces: {a}
+%d/%m = %b %-d
+%d/%m/%Y = %b %-d, %Y
+
+# --- Historique illisible, erreurs dites près de l'horloge ---
+Historique illisible = History can't be read
+Réessayer = Try again
+Repartir de zéro = Start over
+L'ancien est gardé à côté = The old one is kept next to it
+clé absente = key missing
+journal illisible avec cette clé = history can't be read with this key
+Historique abîmé : {n} entrées retrouvées = Damaged history: {n} items recovered
+Historique non enregistré : {e} = History not saved: {e}
+● non enregistré = ● not saved
+Copie non gardée : presse-papiers occupé = Copy not kept: clipboard busy
+Texte trop long : le début seulement est gardé = Text too long: only the beginning is kept

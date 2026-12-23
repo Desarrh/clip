@@ -228,6 +228,9 @@ impl Planche {
 
     fn enregistrer(&mut self, maintenant: bool) {
         self.sale = None;
+        if self.id == 0 {
+            return; // tableau qu'on vient de supprimer
+        }
         self.t.vue = {
             let o = self.cam.monde(self.canvas.min);
             [o.x, o.y, self.cam.z]
@@ -444,6 +447,12 @@ impl App {
     /// Quitter : réglages enregistrés, images copiées et tableau enregistré jusqu'au bout.
     pub fn fin(&mut self) {
         self.save_settings();
+        // Windows s'éteint : il ne laisse que 4,5 s
+        self.fonds.attendre(Duration::from_secs(if socle::arret::en_cours() { 3 } else { 10 }));
+        if let Some(st) = self.store.as_mut() {
+            st.reessayer();
+        }
+        self.vider_exports(Duration::ZERO);
         if let Some(mut pl) = self.planche.take() {
             if pl.edition.is_some() {
                 pl.valider_texte(&self.ctx);
@@ -473,8 +482,7 @@ impl App {
         let p = dir.join(format!("{sain} {}.png", chrono::Local::now().format("%Y-%m-%d %H.%M.%S")));
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let _ = std::fs::create_dir_all(&dir);
-            match image::save_buffer(&p, &rgba, w, h, image::ColorType::Rgba8) {
+            match super::ecrire_png(&p, &rgba, w, h) {
                 Ok(()) => wake(Job::Info(tr!("Enregistré : {p}", p = p.display()), false)),
                 Err(e) => wake(Job::Info(tr!("Non enregistrée : {e}", e = e), true)),
             }
@@ -1019,8 +1027,8 @@ impl App {
                             .iter()
                             .take(80)
                             .map(|e| {
-                                let t = if e.kind == Kind::Image { if e.text.trim().is_empty() { tr!("Image {w} × {h}", w = e.w, h = e.h) } else { super::one_line(&e.text) } } else { super::one_line(&e.text) };
-                                (e.id, e.kind, e.secret, t.chars().take(70).collect(), e.w, e.h)
+                                let t = if e.kind == Kind::Image { if e.text.trim().is_empty() || e.secret { tr!("Image {w} × {h}", w = e.w, h = e.h) } else { super::one_line(&e.text) } } else { super::one_line(&e.text) };
+                                (e.id, e.kind, e.masquee(), t.chars().take(70).collect(), e.w, e.h)
                             })
                             .collect()
                     })
@@ -1038,7 +1046,7 @@ impl App {
                             let vignette = if *kind == Kind::Image && !*secret {
                                 if !self.thumbs.contains_key(id) {
                                     self.thumbs.insert(*id, None);
-                                    let _ = self.thumb_tx.send(*id);
+                                    self.fonds.vignette(*id);
                                 }
                                 self.thumbs.get(id).cloned().flatten()
                             } else {
@@ -1111,6 +1119,10 @@ impl App {
             }
             if supprimer {
                 let id = pl.id;
+                if let Some(h) = pl.ecriture.take() {
+                    let _ = h.join(); // une écriture en cours le ferait revenir
+                }
+                pl.edition = None;
                 let _ = pl.mag.supprimer(id);
                 pl.sale = None;
                 pl.fiches = pl.mag.fiches();
