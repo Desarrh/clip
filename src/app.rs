@@ -85,7 +85,7 @@ impl Default for Settings {
             jours_texte: 183,
             jours_images: 92,
             limite_mo: 2048,
-            demarrage_windows: true,
+            demarrage_windows: false,
             effacer_secrets_30s: true,
             ocr: true,
             sombre: None,
