@@ -6,6 +6,8 @@ Formerly Mémoire (anciennement Mémoire).
 
 Part of [Copper](https://github.com/Desarrh/copper), a set of small Windows apps · [Clip page with screenshots](https://github.com/Desarrh/copper/blob/main/docs/memoire.md)
 
+<p align="center"><img src="docs/capture.png" width="800" alt="Clip"><br><sub>Wallpaper: David Revoy, CC BY 4.0, peppercarrot.com</sub></p>
+
 A long-memory clipboard and screenshot tool for Windows, written in Rust. It is a single portable exe, it runs without admin rights, and everything stays local.
 
 - **Clipboard history kept for months**: text, images and copied files (by path). Search covers the text and the text recognised in images. A text is kept up to 1 MB (Clip tells you when it cuts one), and its first 256 KB are searched. A deleted entry can be brought back for 10 seconds (Ctrl+Z). You can pin entries, filter links, multi-select (Ctrl/Shift+click) and copy the lot, and press Alt+1…9 to paste one of the first nine.
