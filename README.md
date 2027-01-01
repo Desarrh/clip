@@ -1,8 +1,8 @@
 # Clip
 
-**[⬇ Télécharger Clip.exe / Download Clip.exe](https://github.com/Desarrh/clip/releases/latest/download/Clip.exe)**
+**[⬇ Download Clip.exe](https://github.com/Desarrh/clip/releases/latest/download/Clip.exe)**
 
-Formerly Mémoire (anciennement Mémoire).
+Formerly Mémoire.
 
 Part of [Copper](https://github.com/Desarrh/copper), a set of small Windows apps · [Clip page with screenshots](https://github.com/Desarrh/copper/blob/main/docs/memoire.md)
 
